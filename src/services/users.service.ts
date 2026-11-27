@@ -28,6 +28,13 @@ export const updateMe = async (
     if (input.avatarUrl === null) {
         patch.avatarUrl = null;
     }
+    if (input.onboarded) {
+        // Idempotent: keep the first timestamp on repeat calls.
+        const current = await usersRepo.findUserById(userId);
+        if (current?.onboardedAt === null) {
+            patch.onboardedAt = new Date();
+        }
+    }
 
     try {
         const user = await usersRepo.updateUser(userId, patch);

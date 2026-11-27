@@ -204,6 +204,8 @@ type User = {
   birthday: string | null;     // 'YYYY-MM-DD' or null
   avatarUrl: string | null;    // populated by POST /media/uploads?kind=avatar
   emailVerified: boolean;
+  onboarded: boolean;          // false = genuinely new (first-run not finished or
+                               // skipped). Route first-run by this, not needsProfile.
   role: 'user' | 'admin';
   xp: number;                  // updated atomically on session complete
   streak: number;              // ALWAYS 0 — use /stats/overview.streak instead
@@ -615,6 +617,8 @@ Profile completion. All fields optional; at least one required.
   birthday?: string;      // 'YYYY-MM-DD'; must be ≥ 13 years ago
   avatarUrl?: null;       // only null is accepted — removes the profile photo
                           // (upload a new one via POST /media/uploads?kind=avatar)
+  onboarded?: true;       // first-run finished or skipped; idempotent (keeps the
+                          // first timestamp), can't be set back to false
 }
 
 // 200 Response: { user: User; needsProfile: boolean }
@@ -2352,13 +2356,15 @@ register(email, password)
   → 201 { userId, email }                  → OTP step (carry userId)
 verifyEmail(userId, code)
   → 200 { accessToken, user, needsProfile, welcome } + cookie set
-       needsProfile === true → account-details step (PATCH /users/me)
-       needsProfile === false → /dashboard
+       !user.onboarded && needsProfile → profile setup (/onboarding, PATCH /users/me)
+       otherwise → /dashboard ("how it works" shows there while !user.onboarded)
 ```
+Only `user.onboarded === false` means "new user". A returning user with a
+missing username (`needsProfile === true`) still goes straight to /dashboard.
 For login:
 ```
 login(email, password)
-  → 200 → if needsProfile: account-details step; else /dashboard
+  → 200 → same routing rule as above
   → 401 EMAIL_NOT_VERIFIED → OTP step with details.userId
 ```
 For Google sign-in (when `OAUTH_GOOGLE_CLIENT_ID` is set on the server):
@@ -2372,7 +2378,7 @@ click "Continue with Google"
 on FE /auth/oauth/callback?code=<short>:
   POST /auth/oauth/exchange { code }
   → 200 { accessToken, user, needsProfile, welcome }
-  → route by needsProfile, same as login
+  → route by user.onboarded (+ needsProfile), same as login
 on FE /auth/oauth/error?reason=<...>:
   show a friendly error; common reasons: missing_state, bad_state,
   exchange_failed, AUTH_EMAIL_UNVERIFIED_LINK, OAUTH_EMAIL_UNVERIFIED.

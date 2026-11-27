@@ -23,10 +23,12 @@ export const initAnalytics = (): void => {
         return;
     }
 
-    client = Mixpanel.init(
-        env.MIXPANEL_TOKEN,
-        env.MIXPANEL_API_SECRET ? { secret: env.MIXPANEL_API_SECRET } : {},
-    );
+    // The project has EU data residency; the client's default US host drops
+    // every event. Same host as the frontend (app/analytics/client.ts).
+    client = Mixpanel.init(env.MIXPANEL_TOKEN, {
+        host: 'api-eu.mixpanel.com',
+        ...(env.MIXPANEL_API_SECRET ? { secret: env.MIXPANEL_API_SECRET } : {}),
+    });
 };
 
 /**

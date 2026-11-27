@@ -15,6 +15,22 @@ export type BillingPlan = 'monthly' | 'annual';
  */
 export type AnalyticsEvent =
     | { name: 'account_created'; props: { method: 'email' | 'google' } }
+    // A returning user signed in (never fires for a brand-new account).
+    | { name: 'login_completed'; props: { method: 'email' | 'google' } }
+    | {
+          // Fired once, on the active → complete transition.
+          name: 'study_session_completed';
+          props: {
+              study_mode: string;
+              deck_id: string;
+              cards_count: number;
+              correct_count: number;
+              duration_sec: number;
+              srs_enabled: boolean;
+              is_review_run: boolean;
+          };
+      }
+    | { name: 'achievement_unlocked'; props: { achievement_key: string } }
     | {
           name: 'first_value_reached';
           props: { milestone: 'first_deck' | 'first_session' | 'first_review' };
@@ -61,7 +77,6 @@ export type PropsFor<N extends AnalyticsEventName> = Extract<AnalyticsEvent, { n
 export type UserProps = {
     plan: 'free' | 'premium';
     signup_date: string;
-    acquisition_source: string;
     native_language: string;
     learning_language: string;
     daily_goal_tier: string;

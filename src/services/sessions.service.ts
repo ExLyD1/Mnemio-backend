@@ -4,6 +4,7 @@ import * as activityRepo from '../repositories/activity.repository.js';
 import * as achievementsService from './achievements.service.js';
 import type { PublicAchievement } from './achievements.service.js';
 import * as milestone from './milestone.service.js';
+import * as analytics from './analytics.service.js';
 import { trackStudied } from './user-decks.service.js';
 import { BadRequestError, NotFoundError } from '../shared/errors.js';
 import { toPublicSession, type PublicSession } from '../shared/mappers.session.js';
@@ -195,6 +196,17 @@ export const complete = async (
         .catch(() => []);
 
     void milestone.checkFirstSession(ownerId);
+    // Once per session: completeSession's count guard above rejects a repeat.
+    // "First session" is first_value_reached{first_session}, not a prop here.
+    analytics.track(ownerId, 'study_session_completed', {
+        study_mode: session.mode,
+        deck_id: session.deckId,
+        cards_count: cardsStudied,
+        correct_count: correctAnswers,
+        duration_sec: Math.round(durationMs / 1000),
+        srs_enabled: session.srsEnabled,
+        is_review_run: Boolean(session.runId),
+    });
 
     const fresh = await sessionsRepo.findSessionOwned(sessionId, ownerId);
     if (!fresh) {

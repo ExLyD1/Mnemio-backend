@@ -68,6 +68,7 @@ const seed = async () => {
                 fullName: DEMO_FULL_NAME,
                 username: DEMO_USERNAME,
                 emailVerifiedAt: new Date(),
+                onboardedAt: new Date(),
             },
         });
         console.log(`✔ created user ${user.email}`);

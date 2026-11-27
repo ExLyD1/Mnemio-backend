@@ -286,6 +286,7 @@ export const login = async (
         ip: ctx.ip ?? null,
         userAgent: ctx.userAgent ?? null,
     });
+    analytics.track(user.id, 'login_completed', { method: 'email' });
     return buildAuthResult(fastify, user, ctx);
 };
 
@@ -442,6 +443,7 @@ export const signInWithProvider = async (
             ip: ctx.ip ?? null,
             details: { provider: params.provider },
         });
+        analytics.track(user.id, 'login_completed', { method: params.provider });
         return buildAuthResult(fastify, user, ctx);
     }
 
@@ -466,6 +468,7 @@ export const signInWithProvider = async (
             ip: ctx.ip ?? null,
             details: { provider: params.provider },
         });
+        analytics.track(existingByEmail.id, 'login_completed', { method: params.provider });
         return buildAuthResult(fastify, existingByEmail, ctx);
     }
 
