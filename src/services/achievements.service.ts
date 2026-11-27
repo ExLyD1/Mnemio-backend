@@ -1,4 +1,5 @@
 import * as repo from '../repositories/achievements.repository.js';
+import * as analytics from './analytics.service.js';
 import {
     ACHIEVEMENTS,
     ACHIEVEMENT_BY_KEY,
@@ -128,6 +129,7 @@ export const evaluate = async (
         if (isEarnedNow && !wasEarned) {
             await repo.upsertProgress(userId, a.key, { earnedAt: now, progress: 100 });
             newlyEarned.push(toPublic(a, now));
+            analytics.track(userId, 'achievement_unlocked', { achievement_key: a.key });
         } else if (!wasEarned) {
             // Track progress so the UI can show a bar before the badge unlocks.
             await repo.upsertProgress(userId, a.key, { earnedAt: null, progress });

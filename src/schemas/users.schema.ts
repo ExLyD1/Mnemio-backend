@@ -56,13 +56,16 @@ export const updateMeSchema = z
         // Only `null` is accepted: it removes the profile photo. Setting a new
         // photo goes through POST /media/uploads?kind=avatar.
         avatarUrl: z.null().optional(),
+        // Only `true`: marks first-run done (finished or skipped). Can't be undone.
+        onboarded: z.literal(true).optional(),
     })
     .refine(
         (v) =>
             v.fullName !== undefined ||
             v.username !== undefined ||
             v.birthday !== undefined ||
-            v.avatarUrl !== undefined,
+            v.avatarUrl !== undefined ||
+            v.onboarded !== undefined,
         { message: 'At least one field is required' },
     );
 

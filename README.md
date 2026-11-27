@@ -64,8 +64,8 @@ src/
   repositories/<domain>.repository.ts
   schemas/<domain>.schema.ts                Zod request/response
   shared/{errors,pagination,mappers*}.ts    cross-cutting
-  services/sm2.ts                           pure SuperMemo-2 (no DB)
-test/sm2.test.ts          16 SM-2 cases (matches FE useSpacedRepetition)
+  services/srs-engine.ts                    pure SRS engine (no DB), spec in docs/srs-algorithm.md
+test/srs-engine.test.ts    engine vs reference transitions recorded from Anki
 test/xp.test.ts            7 XP-formula cases
 scripts/seed.ts           idempotent demo seed
 prisma/                    8 migrations, model-per-file (user, deck, card, …)
@@ -150,6 +150,21 @@ npm run seed
 
 Idempotent — re-running is safe.
 
+### Subject / language cleanup (spec 002, one-off)
+
+After the `20261029000000_fixed_subjects` migration, decks it couldn't place are
+`subjectSource = 'pending'`. Back up the database first, then:
+
+```bash
+psql "$SNAPSHOT_URL" -f scripts/sql/preview-subject-mapping.sql   # read-only: what the migration will do
+npx tsx scripts/backfill-subjects.ts --dry-run                    # AI calls, prints every change, WRITES NOTHING
+npx tsx scripts/backfill-subjects.ts --apply                      # writes (only still-pending decks; idempotent)
+psql "$DATABASE_URL" -f scripts/sql/check-subjects.sql            # expect 0 invalid, 0 pending
+```
+
+Without `--apply` the script is always a dry run, and it prints the database
+host before doing anything. The AI calls are a system cost (no user budget).
+
 ### Dev server
 
 ```bash
@@ -161,7 +176,7 @@ Health check: `curl http://localhost:3001/health` → `{"status":"ok"}`
 ### Tests + typecheck
 
 ```bash
-npm test              # SM-2 + XP unit tests (23 cases)
+npm test              # pure-function unit tests (scheduler, .apkg parser, XP, …)
 npm run typecheck     # tsc --noEmit
 ```
 
@@ -220,7 +235,7 @@ Every `Deck` response includes embedded `stats { total, mastered, learning, new,
 | Method | Path | Auth | Description |
 |---|---|---|---|
 | GET | `/decks` | ✓ | Paginated deck list (`{ items, nextCursor, total }`), `?q=` search |
-| POST | `/decks` | ✓ | Create deck (incl. `coverColor`, `glyph`, `subject`, `isPublic`) |
+| POST | `/decks` | ✓ | Create deck (incl. `coverColor`, `glyph`, `subject` — one of the 12 fixed subjects, inferred when omitted — `isPublic`) |
 | GET | `/decks/:id` | ✓ | Deck + **full inline `cards: Card[]`** (cap 1000) |
 | PATCH | `/decks/:id` | ✓ | Update any subset of deck fields |
 | DELETE | `/decks/:id` | ✓ | Delete (cascades to cards, progress, sessions) |
@@ -255,11 +270,11 @@ Sessions expose server-backed summary fields: `counts { again, hard, good, easy 
 
 | Method | Path | Auth | Description |
 |---|---|---|---|
-| POST | `/srs/rate` | ✓ | `{ cardId, rating: 'again' \| 'hard' \| 'good' \| 'easy' }` — runs SM-2 + updates DailyActivity |
+| POST | `/srs/rate` | ✓ | `{ cardId, rating: 'again' \| 'hard' \| 'good' \| 'easy', tz? }` — runs the SRS engine + updates DailyActivity |
 | GET | `/srs/due` | ✓ | Cards due for review (most-overdue first) |
 | GET | `/srs/progress` | ✓ | Full progress map for the user (cap 2000) |
 
-SM-2 mapping (matches the frontend composable): `again`→0 / `hard`→2 / `good`→3 / `easy`→5. EF floored at 1.3.
+Scheduling is Mnemio's SM-2-family engine with Anki-compatible defaults (learning steps 1m/10m, ease 2.5, `hard` is a pass) — see `docs/srs-algorithm.md` and `docs/api-contract.md` § SRS.
 
 ### Dashboard
 
@@ -284,13 +299,25 @@ SM-2 mapping (matches the frontend composable): `again`→0 / `hard`→2 / `good
 
 Catalog is code-defined ([`src/services/achievements.catalog.ts`](./src/services/achievements.catalog.ts)); auto-evaluated on session-complete / rate / card-create.
 
+### Library
+
+| Method | Path | Auth | Description |
+|---|---|---|---|
+| GET | `/library` | ✓ | Decks I authored + decks (mine or others') I've studied ≥ `min(5, cardCount)` cards of, most recently studied first (`?scope=all\|my\|learning`, `?subject`, `?lang`, cursor). First page carries chip `facets`. |
+
+Subjects are a fixed list of 12 ([`src/shared/subjects.ts`](./src/shared/subjects.ts));
+language decks facet on `targetLanguage` from the 28 supported codes. Both
+lists are served by `GET /public/taxonomy`. "Studied" is tracked per user and
+deck in `user_decks` (best-effort side effect of rating / session progress).
+
 ### Discover
 
 | Method | Path | Auth | Description |
 |---|---|---|---|
-| GET | `/discover/decks` | ✓ | Public catalog (`?q`, `?lang`, `?subject`, `?sort=popular\|recent`) |
+| GET | `/discover/decks` | ✓ | Public catalog (`?q`, `?lang` = language being learned, `?subject`, `?sort=popular\|recent`) |
 | GET | `/discover/featured` | ✓ | Curator-flagged decks (≤12) |
-| GET | `/discover/categories` | ✓ | Distinct subjects with deck counts |
+| GET | `/discover/categories` | ✓ | All 12 subjects with public-deck counts + the languages of public language decks |
+| GET | `/public/taxonomy` | — | The fixed subject + language lists and the legacy-slug map (for 301s) |
 
 ### AI
 
@@ -298,12 +325,15 @@ Catalog is code-defined ([`src/services/achievements.catalog.ts`](./src/services
 |---|---|---|---|
 | POST | `/ai/enrich-words` | ✓ | **Key feature.** User pastes a word list (≤100); AI returns one card per word (order preserved). FE persists via existing `/decks/:id/cards/bulk`. Streams via SSE when `Accept: text/event-stream`. |
 | POST | `/ai/generate-deck` | ✓ | Returns an ephemeral deck draft from a topic. Streams via SSE when `Accept: text/event-stream`. |
+| POST | `/ai/classify-subject` | ✓ | Files a deck under one of the 12 subjects (one cheap enum call; **unbudgeted**, falls back to keyword rules) |
 | POST | `/ai/suggest` | ✓ | Mimi contextual nudge (`dashboard` / `deck_detail` / `review`) |
 
 **Providers** (`AI_PROVIDER` env):
 - `mock` (default) — deterministic placeholders; no LLM cost.
-- `anthropic` — Claude Haiku 4.5 via `@anthropic-ai/sdk`. Requires
-  `ANTHROPIC_API_KEY`.
+- `anthropic` — Claude via `@anthropic-ai/sdk`. Requires
+  `ANTHROPIC_API_KEY`. The model and thinking effort are set per route (chat,
+  EN content, UK content, photo) — see `ANTHROPIC_*` in `.env.example` and
+  `src/services/ai.models.ts`.
 
 Response shapes are identical across providers — FE never branches on
 `provider`.

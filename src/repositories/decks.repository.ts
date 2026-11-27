@@ -1,5 +1,6 @@
 import type { Prisma } from '../../generated/prisma/client.js';
 import { prisma } from '../db/prisma.js';
+import type { Subject, SubjectSource } from '../shared/subjects.js';
 
 export type ListDecksParams = {
     ownerId: string;
@@ -64,6 +65,16 @@ export const listDeckTitles = (ownerId: string, max = 500) =>
 // be the owner.
 export const findDeckByIdUnscoped = (id: string) => prisma.deck.findUnique({ where: { id } });
 
+// Of `ids`, the decks the user may study: their own, or anyone's public deck.
+// Missing and private-not-owned decks are simply absent from the result.
+export const findReadableDeckIds = async (userId: string, ids: string[]): Promise<string[]> => {
+    const rows = await prisma.deck.findMany({
+        where: { id: { in: ids }, OR: [{ authorId: userId }, { isPublic: true }] },
+        select: { id: true },
+    });
+    return rows.map((r) => r.id);
+};
+
 export type DeckCreateData = {
     title: string;
     description: string;
@@ -72,7 +83,8 @@ export type DeckCreateData = {
     isPublic?: boolean;
     coverColor?: string | null;
     glyph?: string | null;
-    subject?: string | null;
+    subject: Subject;
+    subjectSource: SubjectSource;
     sourceDeckId?: string | null;
 };
 
@@ -84,7 +96,8 @@ export type DeckUpdateData = Partial<{
     isPublic: boolean;
     coverColor: string | null;
     glyph: string | null;
-    subject: string | null;
+    subject: Subject;
+    subjectSource: SubjectSource;
 }>;
 
 export const createDeck = (ownerId: string, data: DeckCreateData) =>
@@ -98,7 +111,8 @@ export const createDeck = (ownerId: string, data: DeckCreateData) =>
             isPublic: data.isPublic ?? false,
             coverColor: data.coverColor ?? null,
             glyph: data.glyph ?? null,
-            subject: data.subject ?? null,
+            subject: data.subject,
+            subjectSource: data.subjectSource,
             sourceDeckId: data.sourceDeckId ?? null,
         },
     });

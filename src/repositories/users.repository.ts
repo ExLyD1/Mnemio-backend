@@ -5,6 +5,7 @@ export type UpdateMePatch = {
     username?: string;
     birthday?: Date;
     avatarUrl?: string | null;
+    onboardedAt?: Date;
 };
 
 export const findUserById = (id: string) => prisma.user.findUnique({ where: { id } });

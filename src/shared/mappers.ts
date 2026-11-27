@@ -8,6 +8,7 @@ export type PublicUser = {
     birthday: string | null;
     avatarUrl: string | null;
     emailVerified: boolean;
+    onboarded: boolean;
     role: string;
     xp: number;
     streak: number;
@@ -23,6 +24,7 @@ export const toPublicUser = (user: User): PublicUser => ({
     birthday: user.birthday ? user.birthday.toISOString().slice(0, 10) : null,
     avatarUrl: user.avatarUrl,
     emailVerified: user.emailVerifiedAt !== null,
+    onboarded: user.onboardedAt !== null,
     role: user.role,
     xp: user.xp,
     streak: user.streak,

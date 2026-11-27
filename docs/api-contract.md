@@ -9,11 +9,11 @@
 **Contract is complete.** P0 + P1 + P2 from `backend-plan.md` are all shipped,
 plus the post-MVP additions (Google OAuth, account deletion, welcome flags,
 Quizlet/text imports, deck import/export, real-time AI chat, and paid
-subscriptions via Stripe). **65 endpoints under `/api/v1`** + `GET /health` +
+subscriptions via Paddle). **65 endpoints under `/api/v1`** + `GET /health` +
 `GET /ready` + static `/media/*`. Nothing in this document is "coming later"
 unless it says so explicitly.
 
-### Endpoint inventory (66 under `/api/v1`)
+### Endpoint inventory (69 under `/api/v1`)
 
 | Domain | Endpoints |
 |---|---|
@@ -26,13 +26,14 @@ unless it says so explicitly.
 | Dashboard | `GET /dashboard` |
 | Achievements | `GET /achievements` · `GET /achievements/unseen` · `POST /achievements/ack` |
 | Stats | `GET /stats/overview` · `GET /stats/series` · `GET /stats/activity` · `GET /stats/decks` · `GET /stats/study-time` · `GET /stats/decks-studied` · `GET /stats/card-series` |
+| Library | `GET /library` |
 | Discover | `GET /discover/decks` · `GET /discover/featured` · `GET /discover/categories` · `POST /decks/:id/copy` |
-| AI | `GET /ai/usage` · `POST /ai/enrich-words` · `POST /ai/generate-deck` · `POST /ai/deck-from-image` · `POST /ai/suggest` |
+| AI | `GET /ai/usage` · `POST /ai/enrich-words` · `POST /ai/generate-deck` · `POST /ai/deck-from-image` · `POST /ai/classify-subject` · `POST /ai/suggest` |
 | Imports | `POST /imports/quizlet` · `POST /imports/text` |
 | Chat | `GET /chat/conversations` · `POST /chat/conversations` · `GET /chat/conversations/:id` · `PATCH /chat/conversations/:id` · `DELETE /chat/conversations/:id` · `POST /chat/conversations/:id/messages` |
-| Public (SEO) | `GET /public/discover/decks` · `GET /public/discover/categories` · `GET /public/decks/:id` · `GET /public/sitemap/decks` |
+| Public (SEO) | `GET /public/discover/decks` · `GET /public/discover/categories` · `GET /public/taxonomy` · `GET /public/decks/:id` · `GET /public/sitemap/decks` |
 | Media | `POST /media/uploads` (+ static serve at `GET /media/<userId>/<file>`) |
-| Billing | `POST /billing/checkout` · `GET /billing/subscription` · `POST /billing/portal` · `POST /billing/webhook` |
+| Billing | `GET /billing/subscription` - `POST /billing/portal` - `POST /billing/cancel` - `POST /billing/pause` - `POST /billing/resume` - `POST /billing/change-plan/preview` - `POST /billing/change-plan` - `GET /billing/payment-method-transaction` - `GET /billing/invoices` - `GET /billing/invoices/:id/pdf` - `POST /billing/webhook` |
 | Ops | `GET /health` · `GET /ready` (both un-prefixed) |
 
 ### Invariants the FE must respect
@@ -42,17 +43,18 @@ unless it says so explicitly.
 | 1 | Refresh token is an **HttpOnly cookie** `mnemio_refresh` on path `/api/v1/auth`. **Never in any body.** Send `credentials: 'include'` on every call. |
 | 2 | Access token in `localStorage`, sent as `Authorization: Bearer …`. |
 | 3 | On `{ code: 'AUTH_INVALID_TOKEN' }` → `POST /auth/refresh` (no body), retry once; on `{ code: 'AUTH_INVALID_REFRESH' }` → hard logout, never retry. |
-| 4 | `POST /srs/rate` body is `{ cardId, rating }` — `'again'\|'hard'\|'good'\|'easy'`. Server derives `deckId`. |
-| 5 | Session XP is **server-computed** `correct*10 + 25`. Never send `xp`. The user's total `xp` changes server-side — refresh via `/auth/me` or `/dashboard.stats.xp`. |
+| 4 | `POST /srs/rate` body is `{ cardId, rating, tz? }` — `'again'\|'hard'\|'good'\|'easy'`. Server derives `deckId`. |
+| 5 | Session XP is **server-computed** `correct*10 + 25`. The +25 is awarded **at most once per `runId`**, to the first session of the run that completes; sessions without `runId` always get it. Never send `xp`. The user's total `xp` changes server-side — refresh via `/auth/me` or `/dashboard.stats.xp`. |
 | 6 | `User.fullName` (was `displayName`); `User.streak` is exposed but always `0` — use `/stats/overview.streak` instead. |
 | 7 | Username-taken error code is `AUTH_USERNAME_TAKEN`. |
-| 8 | Every list response is `{ items, nextCursor }`; one variant (`GET /decks`) adds `total`. Cursor is opaque. |
+| 8 | Every list response is `{ items, nextCursor }`; the paged ones (`GET /decks`, `GET /library`, Discover) add `total`. Cursor is opaque. |
 | 9 | Ownership is checked at the repo layer — listing/**modifying** someone else's deck/card/session always returns `404 *_NOT_FOUND` or `403 *_FORBIDDEN`. **Exception (public decks):** an authenticated non-owner may **read, study, and rate** a deck with `isPublic = true` — `GET /decks/:id`, `POST /sessions`, and `POST /srs/rate` succeed. SRS is keyed by `(requesterId, cardId)`, so each studier has fully independent progress and a viewer never touches the owner's. **Writes stay owner-only** (`PATCH`/`DELETE` deck, all card create/update/delete). Flipping `isPublic = false` re-locks read/study/rate immediately (back to `404`); previously-written viewer SRS rows persist but become unreachable. |
 | 10 | Only one `active` session per user. Both `POST /sessions` and `POST /sessions/:id/resume` flip a pre-existing active session to `incomplete` atomically. |
 | 11 | Every auth response (`login`, `verify-email`, `refresh`, `me`) now carries `welcome: { hasDeck, hasSession, hasReviewed }` — use it for dashboard variant selection instead of fanning out three count probes from the FE. |
 | 12 | `/imports/*` and `/ai/*` share a per-user daily-cap rollup in `ai_usage`. A user can hit the import cap without affecting AI calls and vice versa — distinct error codes (`IMPORT_BUDGET_EXCEEDED` vs `AI_BUDGET_EXCEEDED`). |
 | 13 | `/chat/conversations/:id/messages` is the only endpoint where partial-success matters: a streamed assistant reply that gets cut mid-flight is persisted with `status: 'partial'` and the user is NOT charged a daily-cap unit. The FE can render the half-reply and offer "retry." |
 | 14 | `GET /auth/me` (and every token-issuing auth response) now returns `plan: 'free' \| 'premium'` at the top level. Store it in auth state alongside `user` — the FE uses it to show/hide premium UI and to optimistically gate features before the server enforces them. On `403 PREMIUM_REQUIRED` from any endpoint, show the paywall modal (the server enforces even if the FE shows the feature). |
+| 15 | `deck.subject` is always one of the 12 `Subject` slugs (never null, never free text); a deck created without one gets `languages` (source ≠ target) or `other`. Discover's `subject` filter takes the same slugs. |
 
 ### Demo data
 `npm run seed` creates `demo@mnemio.local` / `demo-password-123` (pre-verified,
@@ -134,6 +136,7 @@ type ApiError = {
 | `DECK_NOT_FOUND` / `CARD_NOT_FOUND` / `SESSION_NOT_FOUND` | resource routes | 404 page or toast |
 | `DECK_EMPTY` | `POST /sessions` | Disable "Study" CTA when `cardCount === 0` |
 | `SESSION_NOT_ACTIVE` | `POST /sessions/:id/complete` | Refetch session, sync FE state |
+| `SESSION_NO_CARDS` | `POST /sessions` | None of the `cardIds` belong to this deck — a client bug; show a generic error |
 | `AI_TOO_MANY_WORDS` | `POST /ai/enrich-words` | "Max {max} words per batch — got {got}." `details.{max,got}` |
 | `AI_BUDGET_EXCEEDED` | any `/ai/*` | "Daily AI quota reached." `details.kind`, `details.capPerDay` |
 | `AI_PROVIDER_ERROR` | any `/ai/*` | Generic "AI is having a moment — try again." `details.providerStatus` for logs |
@@ -155,9 +158,12 @@ type ApiError = {
 | `CHAT_NOT_FOUND` | any `/chat/conversations/:id*` | 404 — conversation missing or owned by someone else. |
 | `CHAT_BUSY` | `POST /chat/conversations/:id/messages` | 409 — a reply is already streaming in this conversation (another tab). Nothing was written; wait for it to finish. |
 | `PREMIUM_REQUIRED` | any gated endpoint | 403 — feature requires an active subscription. Show paywall/upgrade modal. |
-| `BILLING_NOT_CONFIGURED` | any `/billing/*` | 400 — Stripe keys absent on this deployment. Hide billing UI entirely. |
-| `BILLING_NO_SUBSCRIPTION` | `POST /billing/portal` | 404 — user has no subscription row. Treat the same as `plan: 'free'`. `GET /billing/subscription` returns `200 null` instead. |
-| `BILLING_PRICE_NOT_CONFIGURED` | `POST /billing/checkout` | 400 — specific plan price ID missing in env. Fall back to the other plan or show "unavailable". |
+| `BILLING_NOT_CONFIGURED` | any `/billing/*` | 400 — Paddle keys absent on this deployment. Hide billing UI entirely. |
+| `BILLING_NO_SUBSCRIPTION` | Billing management endpoints (including portal) | 404 — user has no subscription row. Treat the same as `plan: 'free'`. `GET /billing/subscription` returns `200 null` instead. |
+| `BILLING_INVALID_STATE` | Billing actions | 409 - action not allowed in the current state. |
+| `BILLING_PROVIDER_ERROR` | Billing management | 502 - Paddle request failed; no local subscription change. Provider code is logged, raw messages are not exposed. |
+| `BILLING_INVOICE_NOT_FOUND` | Invoice PDF | 404 - transaction belongs to another subscription/customer or has no nonzero invoice. |
+| `BILLING_PRICE_NOT_CONFIGURED` | FE checkout | Raised client-side when a plan has no Paddle price ID in `app/data/plans.ts`. |
 
 **429 envelope:** `@fastify/rate-limit` is now configured with our standard
 envelope, so a rate-limited request returns
@@ -198,6 +204,8 @@ type User = {
   birthday: string | null;     // 'YYYY-MM-DD' or null
   avatarUrl: string | null;    // populated by POST /media/uploads?kind=avatar
   emailVerified: boolean;
+  onboarded: boolean;          // false = genuinely new (first-run not finished or
+                               // skipped). Route first-run by this, not needsProfile.
   role: 'user' | 'admin';
   xp: number;                  // updated atomically on session complete
   streak: number;              // ALWAYS 0 — use /stats/overview.streak instead
@@ -210,16 +218,39 @@ type User = {
 type Plan = 'free' | 'premium';
 
 // Current subscription details. Returned by GET /billing/subscription.
-// Null / 404 means no subscription row exists — treat as plan: 'free'.
-type Subscription = {
-  id: string;
-  status: 'trialing' | 'active' | 'past_due' | 'canceled' | 'expired';
-  plan: 'monthly' | 'annual';
-  currentPeriodStart: string;   // ISO 8601 UTC
-  currentPeriodEnd: string;     // ISO 8601 UTC — access until this date on 'canceled'
-  cancelAtPeriodEnd: boolean;   // true when user canceled but period hasn't ended
-  trialEnd: string | null;      // ISO 8601 UTC, non-null only during 'trialing'
+// A 200 null response means no subscription row exists — treat as plan: 'free'.
+type Money = { amount: number; currency: string }; // major currency units
+type SubscriptionDto = {
+    id: string;
+    status: 'trialing' | 'active' | 'past_due' | 'paused' | 'canceled';
+    plan: 'monthly' | 'annual';
+    currentPeriodStart: string;
+    currentPeriodEnd: string;
+    cancelAtPeriodEnd: boolean;
+    trialEnd: string | null;
+    scheduledChange: {
+        action: 'cancel' | 'pause' | 'resume';
+        effectiveAt: string;
+        resumeAt: string | null;
+    } | null;
+    price: Money | null; // what the customer pays per period: country price, incl. tax (not the base list price)
+    paymentMethod: {
+        brand: string;
+        last4: string;
+        expMonth: number | null;
+        expYear: number | null;
+        declineReason: string | null;
+    } | null;
+    pastDue: {
+        amount: number;
+        currency: string;
+        failedAt: string;
+        nextRetryAt: string | null;
+        graceEndsAt: string;
+    } | null;
+    scheduledPlanChange: 'monthly' | 'annual' | null;
 };
+type Subscription = SubscriptionDto;
 
 type DeckStats = {
   total: number;          // = cardCount
@@ -229,6 +260,11 @@ type DeckStats = {
   due: number;            // cards due now (nextReviewAt ≤ now)
   masteredPct: number;    // 0..100, rounded
 };
+
+// The fixed deck taxonomy (spec 002). Labels are the FE's job (en + uk).
+type Subject =
+  | 'languages' | 'medicine' | 'science' | 'math' | 'technology' | 'humanities'
+  | 'social' | 'business' | 'law' | 'arts' | 'test-prep' | 'other';
 
 type Deck = {
   id: string;
@@ -241,10 +277,11 @@ type Deck = {
   cardCount: number;
   coverColor: string | null;   // P2: '#RRGGBB' hex
   glyph: string | null;        // P2: short symbol/emoji, ≤ 8 chars
-  subject: string | null;      // P2: e.g. 'languages', 'science'
+  subject: Subject;            // always one of the 12 fixed subjects (spec 002)
   featured: boolean;           // P2: curator-flagged for Discover home
   copyCount: number;           // P2: # of times this deck has been cloned
   sourceDeckId: string | null; // P2: id of the public deck this was copied from
+  importedFrom: 'anki' | null; // set for decks created by POST /imports/apkg
   stats: DeckStats;            // P1: embedded per-deck stats
   createdAt: string;
   updatedAt: string;
@@ -312,6 +349,7 @@ type StudySession = {
   counts: SessionCounts;       // P1: per-grade tally
   revisitCardIds: string[];    // P1: cards the user flagged to revisit
   durationMs: number;          // P1: ms spent in this session
+  runId: string | null;        // groups the per-deck sessions of one review run
   startedAt: string;
   endedAt: string | null;
   completedAt: string;
@@ -337,6 +375,9 @@ type Preference = {
   learningLanguages: string[];
   avatarHue: number | null;    // 0..360
   mimiPlacement: 'left' | 'right' | null;
+  mascot: 'panda' | 'red' | 'pink' | 'axolotl'; // panda when stored null
+  palette: 'green' | 'violet' | 'pink'; // green when stored null
+  defaultStudyMode: 'srs' | 'know' | null;
   favorites: string[];         // deckIds
   updatedAt: string;
 };
@@ -576,6 +617,8 @@ Profile completion. All fields optional; at least one required.
   birthday?: string;      // 'YYYY-MM-DD'; must be ≥ 13 years ago
   avatarUrl?: null;       // only null is accepted — removes the profile photo
                           // (upload a new one via POST /media/uploads?kind=avatar)
+  onboarded?: true;       // first-run finished or skipped; idempotent (keeps the
+                          // first timestamp), can't be set back to false
 }
 
 // 200 Response: { user: User; needsProfile: boolean }
@@ -632,7 +675,8 @@ Example (after `npm run seed`):
   isPublic?: boolean;         // privacy toggle; **default false** (private)
   coverColor?: string | null; // P2: '#RRGGBB' hex
   glyph?: string | null;      // P2: 1–8 chars (emoji ok)
-  subject?: string | null;    // P2: 1–40 chars
+  subject?: Subject;          // fixed list; omitted → 'languages' if source ≠ target, else 'other'.
+                              // Anything else (legacy slug, free text, null) → 400 VALIDATION_ERROR.
 }
 // 201 Response: Deck
 ```
@@ -684,7 +728,8 @@ Example:
 #### `PATCH /decks/:id`  *(auth)*
 ```ts
 // Request: any subset of the POST /decks body, including isPublic /
-//          coverColor / glyph / subject. null clears the optional fields.
+//          coverColor / glyph / subject. null clears coverColor / glyph;
+//          `subject` is never null (400) — it must be one of the 12.
 // 200 Response: Deck
 ```
 
@@ -790,12 +835,23 @@ session is flipped to `incomplete` before the new one becomes `active`.
 //   deckId: string;
 //   mode: 'flashcard' | 'multiple_choice' | 'srs';
 //   srsEnabled?: boolean;      // default true; false = "Just browse" (no SM-2 grading)
+//   cardIds?: string[];        // 1–1000 uuids: the cards this round will show, in order.
+//                              // Intersected with the deck's cards; none left → 400 SESSION_NO_CARDS.
+//                              // Absent = the whole deck.
+//   runId?: string;            // uuid; groups the sessions of one review run (see below)
 // }
 
-// 201 Response: StudySession  (status: 'active', cardIds: deck snapshot,
-//                              cardIndex: 0, correct: 0)
-// Errors: 404 DECK_NOT_FOUND · 400 DECK_EMPTY
+// 201 Response: StudySession  (status: 'active', cardIds: deck snapshot or the
+//                              requested subset, cardIndex: 0, correct: 0)
+// Errors: 404 DECK_NOT_FOUND · 400 DECK_EMPTY · 400 SESSION_NO_CARDS
 ```
+> **Review runs.** `/review` keeps no session open while reviewing. When the run
+> ends (or the user leaves) the client writes one session per deck it touched —
+> `POST /sessions { deckId, mode, srsEnabled, runId, cardIds }` then
+> `POST /sessions/:id/complete { correct, counts, revisitCardIds, durationMs }` —
+> sequentially, all with the same client-generated `runId`. Only the first of
+> them to complete gets the +25 (invariant #5), so a run over N decks earns
+> exactly `10 × Σcorrect + 25`.
 
 #### `PATCH /sessions/:id`  *(auth)*
 Append progress and Session Summary state mid-session. **At least one** field
@@ -814,10 +870,19 @@ required; FE patches incrementally.
 ```
 
 #### `POST /sessions/:id/complete`  *(auth)*
-Close session. **XP is server-computed**: `correct * 10 + 25`. User's total XP
-incremented atomically.
+Close session. **XP is server-computed**: `correct * 10 + 25`, where the +25 is
+skipped if another session with the same `runId` already completed. User's total
+XP incremented atomically.
 ```ts
-// Request: (empty body)
+// Request: optional; an empty body behaves exactly as before.
+// {
+//   correct?: number;
+//   counts?: { again, hard, good, easy };
+//   revisitCardIds?: string[];                // ≤ 1000 ids
+//   durationMs?: number;
+// }
+// Same field rules as PATCH /sessions/:id. Applied and completed in a single
+// write, so XP uses the snapshot's `correct`.
 // 200 Response: StudySession & { newAchievements: Achievement[] }
 //   (status: 'complete', xpAwarded set)
 // Errors: 400 SESSION_NOT_ACTIVE · 404 SESSION_NOT_FOUND
@@ -866,23 +931,81 @@ Most-recent incomplete session (or `null`). Powers "Continue studying" CTA.
 ### SRS
 
 #### `POST /srs/rate`  *(auth)*
-Rate a card. Server runs SM-2 and upserts the user's `CardProgress`.
+Rate a card. Server runs Mnemio's SRS engine (`services/srs-engine.ts`,
+spec in `docs/srs-algorithm.md`, checked against transitions recorded from
+Anki) and upserts the user's `CardProgress`.
 ```ts
-// Request: { cardId: string; rating: 'again' | 'hard' | 'good' | 'easy' }
-// 200 Response: CardProgress & { newAchievements: Achievement[] }
-// newAchievements: any achievement(s) unlocked by this rating, empty
-// array otherwise — see "Achievements" below.
-// Errors: 404 CARD_NOT_FOUND · 403 CARD_FORBIDDEN
+// Request: { cardId: string; rating: 'again' | 'hard' | 'good' | 'easy'; tz?: string /* IANA; else X-Timezone header */ }
+// 200 Response: CardProgress & {
+//   newAchievements: Achievement[];
+//   requeueAt: string | null;   // set while the card is in an intraday (re)learning step
+//   previews: Previews | null;  // button previews for that next appearance
+// }
+// Errors: 404 CARD_NOT_FOUND · 403 CARD_FORBIDDEN · 400 VALIDATION_ERROR (bad tz)
 ```
-Rating → SM-2 quality mapping (matches the frontend composable). EF delta uses
-the standard SuperMemo-2 formula `ΔEF = 0.1 − (5−q)(0.08 + (5−q)·0.02)`, with EF
-floored at 1.3.
-| Rating | Quality | Effect |
-|---|---|---|
-| `again` | 0 | Failure path: repetitions=0, interval=1d, **EF −0.2** |
-| `hard`  | 2 | Treated as failure (q<3): same reset path, **EF −0.32** |
-| `good`  | 3 | Advance: repetitions++, interval = 1 / 6 / round(prev × prevEF), **EF −0.14** |
-| `easy`  | 5 | Advance same way, **EF +0.10** |
+`CardProgress` additionally carries `state: 'new'|'learning'|'review'|'relearning'`,
+`lapses`, `leeched`, `remainingSteps`, `reps`.
+
+Defaults (Anki-compatible): learning steps 1m 10m, relearning 10m, graduating 1d / easy 4d,
+starting ease 2.5 (min 1.3; again −0.2, hard −0.15, easy +0.15), easy bonus 1.3,
+hard ×1.2, lapse multiplier 0, max interval 36500d, leech at 8 lapses, review
+fuzz and learning-step fuzz (deterministic per card + reps). `hard` is a pass.
+Review days roll over at 04:00 in `tz`. `repetitions` = consecutive passing
+answers (again → 0), which keeps the mastery rule (`repetitions >= 3`).
+
+```ts
+type Previews = Record<'again'|'hard'|'good'|'easy', { kind: 'secs' | 'days'; value: number }>;
+```
+
+#### `GET /srs/queue`  *(auth)*
+The Anki-style study queue for "now", ready to render in one response (no
+client-side per-deck fan-out).
+```ts
+// Query: ?deckId?=uuid
+//        &deckIds?=uuid,uuid,…   // 1–50, comma-separated, deduped; NOT with deckId
+//        &extraNew?=0..100       // only meaningful with deckId; ignored otherwise
+//        &limit?=number(<=2000, due reviews; default 200)
+// Timezone: X-Timezone header (else ?tz), as everywhere else
+// 200 Response
+{
+  items: {
+    card: Card;                     // the full card, as GET /decks/:id returns it
+    state: SrsState;
+    dueAt: string | null;           // null for new cards
+    previews: Previews;
+    progress: CardProgress | null;  // includes deckId; null for new cards
+    deckId: string;
+    deckTitle: string;
+  }[];
+  counts: { new: number; learning: number; review: number };
+  nextDueAt: string | null;      // earliest future due beyond the returned items
+  newAvailable: number;          // new cards held back by the daily limit
+  limits: { newPerDay: number; newIntroducedToday: number };
+  byDeck: {
+    deckId: string;
+    deckTitle: string;
+    coverColor: string | null;
+    glyph: string | null;
+    due: number;                 // ≥ 1
+  }[];
+}
+// Errors: 404 DECK_NOT_FOUND · 403 CARD_FORBIDDEN (deckId only) · 400 VALIDATION_ERROR
+```
+With `deckId`: due (re)learning + due reviews + new cards by `position`
+(20/day per deck, + `extraNew`). With `deckIds`: the same due cards as the
+unscoped queue, narrowed to those decks (no new cards; `limit` caps reviews
+across the selection). If **any** id is missing or private-not-owned → `404
+DECK_NOT_FOUND` (not 403, so private decks can't be enumerated). `deckId` +
+`deckIds`, more than 50 ids, an empty list or a non-uuid → `400
+VALIDATION_ERROR`. Without either: due cards across all accessible
+decks, no new cards. Order: due learning, then reviews with new cards mixed in
+evenly, then learning cards due within 20 minutes (learn-ahead).
+
+`byDeck` is always present (may be `[]`): per deck in the request's scope, the
+due cards the query would return **ignoring `limit`** (`nextReviewAt ≤ now`,
+plus intraday learning/relearning within the learn-ahead window). New cards are
+never counted; only decks with `due ≥ 1`. Order: `due DESC, deckTitle ASC,
+deckId ASC`. Powers the `/review` hub.
 
 #### `GET /srs/due`  *(auth)*
 ```ts
@@ -905,27 +1028,6 @@ floored at 1.3.
 ```
 `nextReviewAt ASC` (most-overdue first). Only cards with an existing
 `CardProgress` row appear (i.e. rated at least once and now due).
-
-#### `GET /srs/queue`  *(auth)*
-The review queue, ready to render: each due card with its full card row, its
-progress and its deck title. Prefer this over assembling the queue client-side
-— doing that meant listing every deck and then fetching each deck individually
-(20+ requests per page load), and any deck past the paging bound went missing
-from the queue.
-```ts
-// Query: ?limit?=number(<=2000)  default 500
-
-// 200 Response
-{
-  items: {
-    card: Card;                    // the full card, as GET /decks/:id returns it
-    progress: CardProgress;        // includes deckId
-    deckId: string;
-    deckTitle: string;
-  }[];
-}
-```
-Same due rule and ordering as `GET /srs/due`.
 
 #### `GET /srs/progress`  *(auth)*
 Full progress map for the user. Powers the FE's `srs.progress` store. Capped
@@ -976,8 +1078,8 @@ Lazy-creates an empty row on first access; never returns 404.
 ```
 
 #### `PATCH /users/me/preferences`  *(auth)*
-All fields optional; **at least one** required. `null` clears the field; arrays
-replace.
+All fields optional; **at least one** required. `null` clears nullable fields; arrays
+replace. Mascot/palette accept only enum strings (not null); invalid values return 400 `VALIDATION_ERROR`.
 ```ts
 // Request
 {
@@ -987,7 +1089,10 @@ replace.
   learningLanguages?: string[];    // ≤ 10 entries
   avatarHue?: number | null;       // 0..360
   mimiPlacement?: 'left' | 'right' | null;
+  mascot?: 'panda' | 'red' | 'pink' | 'axolotl';
+  palette?: 'green' | 'violet' | 'pink';
   favorites?: string[];            // deckIds, ≤ 500
+  defaultStudyMode?: 'srs' | 'know' | null; // null = ask every time
 }
 // 200 Response: Preference
 // Errors: 400 VALIDATION_ERROR
@@ -1181,6 +1286,60 @@ never restarts at 0 for a user who already had mastered cards.
 > cards have lapsed — intended. Historical `masteredAt` (backfilled) is
 > approximate; masteries recorded from the migration onward are exact.
 
+### Library
+
+#### `GET /library`  *(auth)*
+Every deck the requester is **learning or owns**: the decks they authored, plus
+any deck — theirs or someone else's public one — they have studied enough of.
+`GET /decks` is unchanged and stays "decks I authored".
+```ts
+// Query
+?scope?='all' | 'my' | 'learning'     // default 'all'
+&subject?=Subject                     // one of the 12
+&lang?=string                         // ISO 639-1 (aliases normalize); matches targetLanguage
+&cursor?=string&limit?=number(<=50)   // default 24
+
+// 200 Response
+{
+  items: LibraryDeck[];
+  nextCursor: string | null;
+  total: number;                      // matches scope + subject + lang
+  facets?: LibraryFacets;             // FIRST PAGE ONLY (no cursor)
+}
+
+type LibraryDeck = DeckWithAuthor & {
+  isOwner: boolean;
+  studiedCount: number;               // distinct cards the requester studied (0 if never)
+  lastStudiedAt: string | null;       // ISO 8601; null = never studied (own decks only)
+  // deck.stats is the REQUESTER's progress, as GET /decks/:id
+};
+
+type LibraryFacets = {
+  scopes: { all: number; my: number; learning: number };    // ignore scope/subject/lang
+  subjects: { subject: Subject; count: number }[];          // within scope; taxonomy order; zeros omitted
+  languages: { lang: string; count: number }[];             // within scope, decks with subject='languages'
+};
+// Errors: 400 VALIDATION_ERROR (scope / subject / lang / limit) · 400 INVALID_CURSOR
+```
+Membership:
+- **my** — `authorId = requester`.
+- **learning** — the requester has studied `>= LEAST(5, cardCount)` distinct
+  cards of the deck (so a fully studied 3-card deck counts; an empty deck never
+  does), **and** the deck is still readable by them (theirs, or `isPublic`).
+- **all** — my ∪ learning.
+
+"Studied" means any mode: an SRS rating, progress through a flashcard /
+multiple-choice round (the cards before `cardIndex`), or a completed round —
+including browse mode (SRS off), abandoned rounds and review runs. A card
+counts once however often it is studied. It is a best-effort side effect: it
+never changes XP, streaks, daily activity, achievements or `/stats/*`.
+
+Sort: `COALESCE(lastStudiedAt, deck.createdAt) DESC, id DESC` — most recently
+studied first, and a just-created own deck lands on top. The cursor is opaque
+(keyset on that key). A deck another user makes private (or deletes) leaves the
+requester's Learning on the next load; their progress is kept, so it returns
+if the deck becomes public again.
+
 ### Discover  *(P2)*
 
 Browse, search, and clone public decks.
@@ -1192,8 +1351,9 @@ Paginated public-deck catalog. Same opaque cursor model as `GET /decks`.
 ?cursor?=string
 &limit?=number(<=50)             // default 20
 &q?=string                       // case-insensitive search on title/description
-&lang?=string                    // ISO 639-1; matches sourceLanguage OR targetLanguage
-&subject?=string                 // e.g. 'languages', 'science'
+&lang?=string                    // ISO 639-1 (aliases normalize; unknown → 400); matches
+                                 // targetLanguage ONLY — the language being learned
+&subject?=Subject                // one of the 12 fixed subjects; anything else → 400
 &sort?='popular' | 'recent'      // default 'recent'
 
 // 200 Response: PageWithTotal<DeckWithAuthor>
@@ -1210,10 +1370,15 @@ Curator-flagged decks (`featured = true`), max 12. Sorted by `updatedAt DESC`.
 ```
 
 #### `GET /discover/categories`  *(auth)*
-Distinct `subject` values across the public catalog, with deck counts. Top 50
-by count.
+Public-catalog deck counts per fixed subject, plus the language facet.
 ```ts
-// 200 Response: { items: { subject: string; count: number }[] }
+// 200 Response
+{
+  items: { subject: Subject; count: number }[];   // always all 12, taxonomy order,
+                                                  // zero counts included (FE hides empties)
+  languages: { lang: string; count: number }[];   // targetLanguage of public decks with
+                                                  // subject='languages', count > 0, by count DESC
+}
 ```
 
 #### `POST /decks/:id/copy`  *(auth)*
@@ -1284,7 +1449,7 @@ shows the result, lets the user review, then commits via the existing
   order verbatim.
 
 **Errors:**
-- `400 AI_TOO_MANY_WORDS` — input exceeds `AI_MAX_WORDS_PER_ENRICH` (default 100).
+- `400 AI_TOO_MANY_WORDS` — input exceeds `MIMI_MAX_WORDS_PER_REQUEST` (default 100).
 - `429 AI_BUDGET_EXCEEDED` — daily per-user cap hit.
 - `502 AI_PROVIDER_ERROR` — upstream LLM failure; retry with backoff.
 - `502 AI_VALIDATION_FAILED` — provider output failed schema validation
@@ -1343,7 +1508,7 @@ not persist** — the FE shows the draft and the user accepts via
     description: string;
     sourceLanguage: string;
     targetLanguage: string;
-    subject?: string;
+    subject?: Subject;             // always one of the 12 (server-normalized; never free text)
     glyph?: string;
     cards: AiCardDraft[];
   };
@@ -1388,7 +1553,7 @@ Request is `multipart/form-data` (not JSON):
     description: string;
     sourceLanguage: string;
     targetLanguage: string;
-    subject?: string;
+    subject?: Subject;             // always one of the 12 (server-normalized; never free text)
     glyph?: string;
     cards: AiCardDraft[];        // may be empty — see `note` below
   };
@@ -1413,7 +1578,7 @@ Request is `multipart/form-data` (not JSON):
 - `400 AI_IMAGE_MISSING` — no `image` field in the multipart body.
 - `400 AI_IMAGE_UNSUPPORTED_TYPE` — MIME type isn't png/jpeg/webp/gif.
 - `400 AI_IMAGE_TOO_LARGE` — image exceeds `AI_IMAGE_MAX_BYTES`.
-- `429 AI_BUDGET_EXCEEDED` — daily `image` cap hit (separate from `generate`).
+- `429 AI_BUDGET_EXCEEDED` — daily `deck` cap hit (a photo deck is a deck).
 - `502 AI_PROVIDER_ERROR` / `502 AI_VALIDATION_FAILED` — same as generate-deck.
 
 ##### Streaming variant — `Accept: text/event-stream`
@@ -1439,6 +1604,30 @@ A `no_text` result streams `start` → `header` (explaining there's nothing to
 learn) → `done` with `note: 'no_text'` and zero `card` events — the FE can
 treat "no cards arrived" and `note` as the same signal.
 
+#### `POST /ai/classify-subject`  *(auth)*
+Files a deck under one of the 12 fixed subjects. Used by the AI-import dialog
+when its category picker is left on **Auto-detect**. One enum answer from the
+cheapest model on ≤ 20 words.
+
+**Not budgeted:** no `ai_usage` reservation, no cap, never `403
+PREMIUM_REQUIRED` / `AI_BUDGET_EXCEEDED` — a system cost, identical for free and
+premium. Only the 30/min per-user rate limit applies. **Never fails on an AI
+problem:** a provider error, a 4 s timeout or an off-list answer returns the
+keyword rules' answer (then the language heuristic) with `source: 'rules'`.
+```ts
+// Request
+{
+  title: string;              // 1–120
+  description?: string;       // ≤ 500
+  sourceLanguage: string;     // as POST /decks (aliases normalize; unknown → 400)
+  targetLanguage: string;
+  words?: string[];           // ≤ 20 entries, ≤ 80 chars each; default []
+}
+// 200 Response
+{ subject: Subject; source: 'ai' | 'rules' }
+// Errors: 400 VALIDATION_ERROR · 429 RATE_LIMITED
+```
+
 #### `POST /ai/suggest`  *(auth)*
 Contextual Mimi nudge for the dashboard / deck detail / review screens.
 Always single-response (small payload, no streaming needed).
@@ -1462,18 +1651,25 @@ Always single-response (small payload, no streaming needed).
 | Limit | Free tier | Premium tier | Throws |
 |---|---|---|---|
 | Request rate | 30/min/user | 30/min/user | `429 RATE_LIMITED` |
-| Daily `enrich` cap | 5/day | 50/day (env) | `429 AI_BUDGET_EXCEEDED` |
-| Daily `generate` cap | 20/day | 200/day (env) | `429 AI_BUDGET_EXCEEDED` |
-| Daily `suggest` cap | 60/day | 600/day (env) | `429 AI_BUDGET_EXCEEDED` |
-| Daily `chat` cap | 50/day | 500/day (env) | `429 AI_BUDGET_EXCEEDED` |
-| Daily `image` cap | 10/day | 100/day (env) | `429 AI_BUDGET_EXCEEDED` |
+| Daily `deck` cap — new decks Mimi makes | 2/day | 100/day (hidden, env) | `429 AI_BUDGET_EXCEEDED` |
+| Daily `message` cap — chat messages the user sends | 50/day | 1000/day (hidden, env) | `429 AI_BUDGET_EXCEEDED` |
+| Daily `action` cap — Mimi generates cards into an existing deck | 5/day | 200/day (hidden, env) | `429 AI_BUDGET_EXCEEDED` |
+| Daily `tip` cap — automatic suggestions (not shown to users) | 100/day | 100/day (env) | `429 AI_BUDGET_EXCEEDED` |
 | Daily `import` cap | 20/day | 200/day (env) | `429 IMPORT_BUDGET_EXCEEDED` |
-| Max words per `enrich` call | 100 | 100 | `400 AI_TOO_MANY_WORDS` |
+| Max words per request (word-list fill) | 100 | 100 | `400 AI_TOO_MANY_WORDS` |
 | Max image size (`deck-from-image` + chat attachment) | 5 MB (env) | 5 MB (env) | `400 AI_IMAGE_TOO_LARGE` |
 
-`image` is its own daily cap — vision calls cost more than text-only ones. It
-covers **both** `POST /ai/deck-from-image` and any chat turn with an attached
-image (a chat turn with an image is metered as `image`, not `chat`).
+Limits count **what the user gets**, not which AI call produced it:
+
+| User sees | Charged |
+|---|---|
+| A new deck — `POST /ai/generate-deck`, `POST /ai/deck-from-image`, chat `create_deck` | 1 `deck` |
+| Cards added to an existing deck — chat `add_cards`, `POST /ai/enrich-words` (word-list fill) | 1 `action` |
+| A chat message (with or without an image) | 1 `message` |
+| Mimi's automatic tip — `POST /ai/suggest` | 1 `tip` |
+
+A chat message that creates a deck costs 1 `message` + 1 `deck`. Internal
+retries never charge twice, and nothing is charged when the call fails.
 
 **`GET /ai/usage`** *(auth)* reports today's consumption for every kind, so the
 UI can show a limit before the user hits it:
@@ -1482,22 +1678,47 @@ UI can show a limit before the user hits it:
 {
   plan: 'free' | 'premium';
   resetsAt: string;                 // ISO — next UTC midnight; counters are per UTC day
+  freeCaps: Record<'deck' | 'message' | 'action' | 'tip' | 'import', number>; // free-plan daily caps, even for Premium
   kinds: Record<
-    'enrich' | 'generate' | 'suggest' | 'import' | 'chat' | 'image',
-    { used: number; cap: number; remaining: number }
+    'deck' | 'message' | 'action' | 'tip' | 'import',
+    { used: number; cap: number; remaining: number; unlimited: boolean }
   >;
 }
 ```
+`unlimited` is `true` for Premium: the cap is a hidden safety net, so the FE
+shows no counter. Free users only need a counter when `remaining` is low.
 Every `429 AI_BUDGET_EXCEEDED` also carries `details.resetsAt` alongside
 `details.kind` and `details.capPerDay`. Show the real reset time; nothing is
 retried automatically.
 
 Free and premium caps are independently configurable via env
-(`AI_DAILY_*_CAP_PER_USER` for free, `AI_DAILY_*_CAP_PREMIUM_PER_USER` for
-premium). The cap used is determined server-side from the caller's active
+(`MIMI_{DECKS,MESSAGES,ACTIONS}_PER_DAY_{FREE,PREMIUM}`, `MIMI_TIPS_PER_DAY`). The cap used is determined server-side from the caller's active
 subscription — the FE never sends plan information in the request body.
 
-### Imports  *(Quizlet + paste-text)*
+### Imports  *(Quizlet + paste-text + Anki .apkg)*
+
+#### `POST /imports/apkg`  *(auth, multipart/form-data)*
+Imports an Anki package (`collection.anki21b` → `anki21` → `anki2`, zstd and
+legacy media maps). Unlike the other imports it **persists**: one deck per Anki
+deck that has cards. Only fields Mnemio cards already have are filled (front/
+back from the rendered templates, tags, cloze type, first image/audio, reading/
+example/part of speech by field name); everything else is kept in
+`Card.sourceData` / `Deck.sourceData` (never returned by the API).
+```ts
+// Fields: file (the .apkg) · sourceLanguage · targetLanguage (as in POST /decks)
+//         · subject? (one of the 12). Present → applied to every deck created.
+//           Absent → each deck is classified from its title + first 10 card words
+//           (system cost; falls back to rules, never fails the import).
+// 201 Response
+{
+  decks: { id: string; title: string; cardCount: number }[];
+  cardsImported: number; cardsSkipped: number; mediaImported: number;
+  warnings: string[]; newAchievements: Achievement[];
+}
+// Errors: 400 IMPORT_APKG_INVALID · 413 IMPORT_APKG_TOO_LARGE (IMPORT_APKG_MAX_BYTES, default 100 MB)
+//         422 IMPORT_APKG_EMPTY · 422 IMPORT_APKG_UNSUPPORTED · 429 import budget
+```
+
 
 Stateless: nothing is persisted by these endpoints. They return
 `AiCardDraft[]` in the same shape as `/ai/enrich-words` so the FE reuses
@@ -1563,7 +1784,8 @@ TSV (`word<TAB>definition`), CSV (`word,definition`), or newline-paired
 Server-persisted multi-turn chat against Claude Haiku 4.5. Conversations
 live in their own tables so users can resume on any device; the sidebar
 orders by `lastMessageAt DESC`. Each user-message turn counts against the
-`chat` daily cap (`AI_DAILY_CHAT_CAP_PER_USER`, default 50).
+`message` daily cap (`MIMI_MESSAGES_PER_DAY_FREE`, default 50); a turn that
+creates a deck or adds cards is additionally charged 1 `deck` / 1 `action`.
 
 The send-message endpoint streams tokens via SSE; all other endpoints are
 plain JSON. SSE-or-JSON negotiation is the same `Accept: text/event-stream`
@@ -1589,13 +1811,21 @@ first and sends the user's first message in a follow-up call.
 ```
 
 #### `GET /chat/conversations/:id`  *(auth)*
-Fetch the conversation header plus its most recent 50 messages, returned
-oldest-first. A message with `status: 'streaming'` means a reply is being
+`GET /api/v1/chat/conversations/:id?before=<cursor>` returns
+`{ conversation, messages, hasMore, before }`. Without `before` it returns the latest
+50 messages; each page is chronological. When `hasMore` is true, `before` is an
+opaque base64url cursor for the oldest returned message (`{ ts: createdAt, id }`).
+Pass it unchanged to fetch up to 50 strictly older messages. Timestamp ties use
+the id as a tiebreaker. The final page returns `hasMore: false, before: null`.
+Ownership is checked on every page (404 for another user's conversation);
+malformed cursors return 400 `INVALID_CURSOR`.
+
+A page is returned oldest-first. A message with `status: 'streaming'` means a reply is being
 generated right now: render the typing indicator and re-fetch until it
 settles, rather than treating an empty assistant row as a failure.
 ```ts
-// 200 Response: { conversation: Conversation; messages: ChatMessage[] }
-// Errors: 404 CHAT_NOT_FOUND
+// 200 Response: { conversation: Conversation; messages: ChatMessage[]; hasMore: boolean; before: string | null }
+// Errors: 400 INVALID_CURSOR; 404 CHAT_NOT_FOUND
 ```
 
 #### `PATCH /chat/conversations/:id`  *(auth)*
@@ -1735,6 +1965,14 @@ grounded in what was actually saved rather than re-deriving it from memory.
 The `topic` branch (`generateDeck`) additionally gets one deterministic retry
 if the draft comes back empty or well short of the requested `count`.
 
+**Subject:** `create_deck` also takes `subject` (enum = the 12) and
+`targetLanguage` (enum = the 28 codes; the preferred spelling of
+`wordsLanguage`, which stays accepted), so the model picks both in the **same
+call** — there is no separate classification request. A missing or invalid
+`subject` falls back to the keyword rules on the title, then to `languages`
+(source ≠ target) / `other`. The deck is stored with `subjectSource 'ai'` or
+`'rules'` accordingly.
+
 **Language:** `add_cards` always uses the open deck's own pair. For
 `create_deck` the model sees `wordsLanguage` (the language being learned →
 `Deck.targetLanguage`) and `definitionsLanguage` (the language the user knows →
@@ -1800,10 +2038,24 @@ and offer the user a "retry" affordance.
 // 502 AI_VALIDATION_FAILED  — provider returned nothing usable
 ```
 
+**Interrupted replies and retries:** `POST /chat/conversations/:id/cancel` (body `{}`)
+requires ownership and returns 204 after requesting cancellation of the active
+reply in this API process. This explicit request also works through proxies
+that keep the upstream SSE connection open. Closing SSE directly cancels the active
+chat provider request; the turn also has a two-minute deadline. The partial
+reply is saved without charging the chat allowance. Reopening a conversation
+marks abandoned streaming placeholders older than three minutes as partial.
+An optional `retryOf` UUID replaces only the latest partial assistant reply
+and its matching user message. The original text must match, and a reply that
+already saved a deck cannot be retried. Invalid/repeated retries return
+`400 CHAT_RETRY_UNAVAILABLE`. Concurrent sends to one conversation return
+`409 CHAT_BUSY`. Chat route throttles are per authenticated user, so customers
+sharing an IP do not consume each other's allowance.
+
 **Context window:** the backend sends only the most recent
 `AI_CHAT_CONTEXT_TURNS` (default 20) `user`+`assistant` messages to the
-LLM, oldest first. Older messages remain in the DB and are returned by
-`GET /chat/conversations/:id` for display but don't ride along to Claude.
+LLM, oldest first. Older messages remain in the DB; `GET /chat/conversations/:id` returns the
+newest 50 for display and accepts `before` to load older pages (see the GET contract above).
 
 **Auto-title rule:** on the user's first message in a conversation, the
 title flips from `"New chat"` to the trimmed message (up to 60 chars, ellipsis
@@ -1823,7 +2075,7 @@ on the sitemap.
 ```ts
 // Same query string as authed GET /discover/decks:
 //   ?cursor?=string&limit?=number(<=50)&q?=string&lang?=string
-//   &subject?=string&sort?=popular|recent   (default 'recent')
+//   &subject?=Subject&sort?=popular|recent   (default 'recent')
 // 200 Response: PageWithTotal<DeckWithAuthor>
 ```
 
@@ -1832,10 +2084,23 @@ Per-user mastery is omitted (no viewer concept). `stats.mastered`,
 `stats.masteredPct` still come from the deck's own `cardCount`.
 
 #### `GET /public/discover/categories`  *(public)*
+Identical body to the authed `GET /discover/categories` (`{ items, languages }`).
+
+#### `GET /public/taxonomy`  *(public, `Cache-Control: public, max-age=3600`)*
+The single source of the fixed lists. Labels are the FE's job (`subject.<slug>`,
+`lang.<code>` in en + uk).
 ```ts
-// 200 Response: { items: { subject: string; count: number }[] }
+// 200 Response
+{
+  subjects: Subject[];                      // the 12, display order
+  languages: string[];                      // the 28 supported ISO 639-1 codes
+  legacySubjects: Record<string, Subject>;  // pre-002 category slug → new slug
+}
 ```
-Identical body to the authed variant.
+**SEO rule:** every legacy `/discover/<old-subject>` URL must answer an HTTP
+**301** to `/discover/<mapped slug>` (FE, server-side in the SSR pass; look the
+slug up, lower-cased, in `legacySubjects`). The sitemap is generated from
+`subjects` only — never from deck data or legacy keys.
 
 #### `GET /public/decks/:id`  *(public)*
 ```ts
@@ -1901,34 +2166,18 @@ attach. For avatars, the response already updated the user row.
 
 ### Billing
 
-Stripe-powered subscription management. Requires `STRIPE_SECRET_KEY`,
-`STRIPE_WEBHOOK_SECRET`, `STRIPE_PRICE_MONTHLY`, and `STRIPE_PRICE_ANNUAL` to
-be set in the backend env. When any of these are absent, every `/billing/*`
-call returns `400 BILLING_NOT_CONFIGURED` — the FE should hide billing UI
-entirely in that case (useful for local dev without a Stripe account).
+Paddle-powered subscription management. Requires `PADDLE_API_KEY`,
+`PADDLE_WEBHOOK_SECRET`, `PADDLE_ENV`, `PADDLE_PRICE_MONTHLY`, and
+`PADDLE_PRICE_ANNUAL` to be set in the backend env. When `PADDLE_API_KEY` is
+absent, every `/billing/*` call returns `400 BILLING_NOT_CONFIGURED` — the FE
+hides its billing UI in that case (useful for local dev without a Paddle
+account).
 
-#### `POST /billing/checkout`  *(auth)*
-Create a Stripe Checkout session and return the hosted-page URL. The FE
-redirects the user to that URL; Stripe handles card collection, then redirects
-back.
-```ts
-// Request
-{ plan: 'monthly' | 'annual' }
-
-// 201 Response
-{ url: string }   // redirect the user here (window.location = url)
-
-// Errors:
-// 400 BILLING_NOT_CONFIGURED     — Stripe keys missing
-// 400 BILLING_PRICE_NOT_CONFIGURED — env missing STRIPE_PRICE_MONTHLY/ANNUAL
-```
-Stripe redirects back to:
-- Success: `${WEB_URL}/billing/success?session_id=<id>`
-- Cancel: `${WEB_URL}/billing/cancel`
-
-On the success page, poll `GET /billing/subscription` until `status` becomes
-`active` or `trialing` (webhook fires within ~1 s in practice; 3 s poll is
-fine).
+> **There is no `POST /billing/checkout`.** Checkout is opened client-side by
+> Paddle.js (`Paddle.Checkout.open`) directly from the pricing page, so the
+> server never mints a checkout session. The FE must pass
+> `customData: { userId }` when opening checkout — that is how the webhook
+> attaches the resulting Paddle subscription to the right Mnemio account.
 
 #### `GET /billing/subscription`  *(auth)*
 Current subscription details.
@@ -1939,10 +2188,15 @@ Current subscription details.
 //                                     // on every page load.
 ```
 
+After checkout completes, the FE lands on `/billing/success` and polls this
+until `status` becomes `active` or `trialing`. Fulfillment is driven by the
+webhook, not by the browser redirect, so the poll is what confirms it.
+
 #### `POST /billing/portal`  *(auth)*
-Create a Stripe Customer Portal session and return the URL. The portal lets
-the user cancel, change payment method, or download invoices — all without
-any custom UI.
+Create a Paddle customer portal session and return the URL. The portal lets
+the user cancel, change payment method, or download invoices — all without any
+custom UI. The Paddle customer ID is resolved server-side from the session's
+user; a client-supplied ID is never trusted.
 ```ts
 // Request: (empty body)
 
@@ -1954,31 +2208,110 @@ any custom UI.
 // 404 BILLING_NO_SUBSCRIPTION — user has never subscribed
 ```
 
-#### `POST /billing/webhook`  *(public — Stripe-signed, **no** JWT)*
-Stripe event receiver. The FE **never calls this directly** — it is only for
-Stripe's servers. Listed here for completeness.
+#### `POST /billing/webhook`  *(public — Paddle-signed, **no** JWT)*
+Paddle event receiver. The FE **never calls this directly** — it is only for
+Paddle's servers. Listed here for completeness.
+
+Signature is verified against `PADDLE_WEBHOOK_SECRET` (the notification
+signing secret, **not** the API key) over the RAW request body. A failed
+verification returns non-2xx so Paddle keeps retrying.
 
 The backend processes:
-| Stripe event | Effect |
+| Paddle event | Effect |
 |---|---|
-| `customer.subscription.created` | Upsert subscription row (→ `trialing`/`active`) |
-| `customer.subscription.updated` | Update status, plan, period, `cancelAtPeriodEnd` |
-| `customer.subscription.deleted` | Set status → `expired` |
-| `invoice.payment_succeeded` | Set status → `active`, advance period dates |
-| `invoice.payment_failed` | Set status → `past_due` |
+| `subscription.created` | Upsert subscription row (→ `trialing`/`active`) |
+| `subscription.activated` / `.trialing` / `.updated` / `.paused` / `.resumed` | Fetch the real recurring total from Paddle first (a failed fetch fails the webhook so Paddle retries). Update status, plan, period, scheduled change, price and cancelAtPeriodEnd; clear failure totals when status leaves past_due. |
+| `subscription.canceled` | Persist status, scheduled change, price and period; clear past-due fields. |
+| `transaction.completed` | Revenue analytics, captured card, clear decline/past-due fields. No receipt email. |
+| `transaction.payment_failed` | Store eligible renewal/past-due transaction totals, failure date and error code; no status change or email. |
+| `transaction.past_due` | Store eligible transaction totals/failure date; no status change or email. |
+| `subscription.past_due` | Preserve known failed totals, store failure date when absent; claim one deferred Payment failed email per episode using pastDueEmailSentAt. |
+| `adjustment.created` | Ledger only; invoices read refund adjustments live. |
 
-All events are idempotent (duplicate delivery is a no-op). Unhandled event
-types return 200 silently.
+Every subscription upsert with status past_due atomically claims pastDueEmailSentAt if null and returns one deferred Payment failed email. This includes subscription.updated, so notification order does not suppress mail. Leaving past_due clears the marker with the failure fields; transaction events do not reset the marker.
+
+All events are idempotent: each `event_id` is recorded in `paddle_webhook_events`
+inside the same transaction that applies it, so an at-least-once redelivery is a
+no-op. Unhandled event types are recorded and ignored, returning 200.
+
+#### In-app subscription management _(auth)_
+
+All paths below are under `/api/v1`. Subscription/customer IDs come only from the JWT user's stored row.
+Actions return 200 `SubscriptionDto` and persist Paddle's response before replying. Provider errors return 502 without local writes. Mutations/preview: 10 requests/minute per route; payment-method/invoice reads: 30/minute per route.
+
+| Endpoint | Body / response and allowed state |
+|---|---|
+| `POST /billing/cancel` | CancelInput below. Active/trialing without a scheduled cancel. Cancel next billing period; store reason, feedback and request time. Cancelled email is deferred until after response. |
+| `POST /billing/pause` | PauseInput below. Active or paused, no scheduled cancellation/plan. Pause next period; resume at currentPeriodEnd plus calendar months, clamped to month end. Clear a scheduled pause before replacing it. For an already paused subscription, schedule a resume on the new date; a date not in the future returns 409. |
+| `POST /billing/resume` | No body (with or without Content-Type: application/json) or `{}`. Remove a scheduled cancel/pause, or resume paused immediately. |
+| `POST /billing/change-plan/preview` | ChangePlanInput below. Different plan, active/trialing, no scheduled change/plan. Annual to monthly requires renewal. Trial upgrades now are allowed. Returns the preview below; no local changes. |
+| `POST /billing/change-plan` | Same body and rules as preview; returns SubscriptionDto. Renewal stores scheduledPlanChange until Paddle reports the target price. |
+| `GET /billing/payment-method-transaction` | Any non-canceled subscription; returns `{ transactionId: string }` for Paddle.js card update. |
+| `GET /billing/invoices` | Returns the list below, newest first, max 50. Fetches completed/past_due/billed/paid transactions for this subscription with live adjustments. |
+| `GET /billing/invoices/:id/pdf` | Returns `{ url: string }` only after verifying transaction subscription AND customer ownership and a nonzero invoice. |
+
+```ts
+// Request bodies
+// Any feedback longer than 500 characters is rejected.
+type CancelInput = {
+  reason: 'too_expensive'|'not_using'|'free_enough'|'missing_feature'|'not_working'|'other';
+  feedback?: string;
+};
+type PauseInput = { months: 1|2|3 };
+type ChangePlanInput = { plan: 'monthly'|'annual'; when: 'now'|'renewal' };
+```
+
+```ts
+// POST /billing/change-plan/preview response
+{
+    plan: 'monthly' | 'annual';
+    when: 'now' | 'renewal';
+    newPrice: Money;
+    credit: Money;
+    dueToday: Money;
+    nextBilledAt: string | null;
+}
+// credit is positive; all Money amounts are major currency units.
+// GET /billing/invoices response
+{
+    items: Array<{
+        id: string;
+        billedAt: string;
+        plan: 'monthly' | 'annual' | null;
+        amount: number;
+        currency: string;
+        status: 'paid' | 'failed' | 'refunded' | 'trial';
+        hasPdf: boolean;
+    }>;
+}
+```
+
+Invoice status: zero total means trial (no PDF); an approved refund adjustment means refunded;
+past_due means failed; otherwise paid. Unrecognized price IDs fall back to the price billing cycle (month = monthly, year = annual); otherwise invoice plan is null. Subscription mapping then falls back to the previous stored plan. PDF URLs are temporary Paddle URLs.
+
+`pastDue` is non-null only for past_due with known totals/date. Its graceEndsAt is exactly currentPeriodEnd (the entitlement boundary). The SDK data supplies no next retry date, so nextRetryAt is null. Scheduled cancellation leaves status active/trialing and preserves access until the period ends. Paused/canceled do not grant Premium.
+
+Plan changes use `prorated_immediately` for now and `full_next_billing_period` for renewal. SDK 3.10 accepts both; the billing/interval-change behavior of full_next_billing_period still needs Paddle sandbox verification.
+
+Billing errors: 400 BILLING_NOT_CONFIGURED, 404 BILLING_NO_SUBSCRIPTION, 409 BILLING_INVALID_STATE, 502 BILLING_PROVIDER_ERROR, 404 BILLING_INVOICE_NOT_FOUND. Zod validation uses the existing 400 VALIDATION_ERROR envelope. GET /billing/subscription retains 200 null when no row exists and reads the local mirror even without a Paddle key.
+
+Subscribe in the Paddle dashboard to the existing subscription.created/activated/trialing/canceled and transaction.completed events, plus **subscription.paused, subscription.resumed, subscription.updated, subscription.past_due, transaction.payment_failed, transaction.past_due, adjustment.created**.
+
+Billing mail uses APP_URL links to /settings/billing (card updates add ?action=update-card), MAIL_PROVIDER and MAIL_FROM. Mail and analytics run after the webhook ACK; failures are logged. The hourly trial-ending job claims future trials ending within 48 hours without a scheduled cancel, once per subscription. Failed mail sends keep the claim (at-most-once attempt; no automatic resend). **No Mnemio receipt email:** Paddle, our merchant of record, sends receipts/invoices already.
 
 #### Subscription lifecycle UX
 | `status` from `GET /billing/subscription` | What the FE should show |
 |---|---|
-| No subscription (404) | "Upgrade to Premium" CTAs; AI quota 429 → paywall modal |
-| `trialing` | "Trial ends on {trialEnd}" banner |
+| No subscription (`null`) | "Upgrade to Premium" CTAs; AI quota 429 → paywall modal |
+| `trialing` | "Trial ends on {trialEnd}" banner — full premium access |
 | `active` | Normal premium experience |
-| `past_due` | "Payment failed — update card" banner (link to `POST /billing/portal`) |
-| `canceled` | "Plan ends on {currentPeriodEnd}" banner + resubscribe CTA; access intact |
-| `expired` | Reverts to free-tier; premium features gate with paywall |
+| `past_due` | "Payment failed — update card" banner (link to `POST /billing/portal`); access intact during dunning |
+| `paused` | Premium features gate with paywall |
+| `canceled` | Reverts to free-tier; premium features gate with paywall |
+
+A pending cancellation is surfaced as `cancelAtPeriodEnd: true` while `status`
+stays `active` — show "Plan ends on {currentPeriodEnd}" and keep access. Access
+also stops at currentPeriodEnd; paused/canceled statuses do not grant access.
 
 ### Health (ops)
 
@@ -2023,13 +2356,15 @@ register(email, password)
   → 201 { userId, email }                  → OTP step (carry userId)
 verifyEmail(userId, code)
   → 200 { accessToken, user, needsProfile, welcome } + cookie set
-       needsProfile === true → account-details step (PATCH /users/me)
-       needsProfile === false → /dashboard
+       !user.onboarded && needsProfile → profile setup (/onboarding, PATCH /users/me)
+       otherwise → /dashboard ("how it works" shows there while !user.onboarded)
 ```
+Only `user.onboarded === false` means "new user". A returning user with a
+missing username (`needsProfile === true`) still goes straight to /dashboard.
 For login:
 ```
 login(email, password)
-  → 200 → if needsProfile: account-details step; else /dashboard
+  → 200 → same routing rule as above
   → 401 EMAIL_NOT_VERIFIED → OTP step with details.userId
 ```
 For Google sign-in (when `OAUTH_GOOGLE_CLIENT_ID` is set on the server):
@@ -2043,7 +2378,7 @@ click "Continue with Google"
 on FE /auth/oauth/callback?code=<short>:
   POST /auth/oauth/exchange { code }
   → 200 { accessToken, user, needsProfile, welcome }
-  → route by needsProfile, same as login
+  → route by user.onboarded (+ needsProfile), same as login
 on FE /auth/oauth/error?reason=<...>:
   show a friendly error; common reasons: missing_state, bad_state,
   exchange_failed, AUTH_EMAIL_UNVERIFIED_LINK, OAUTH_EMAIL_UNVERIFIED.
@@ -2168,24 +2503,28 @@ Important edge cases:
 ### Billing / subscription flow
 
 ```
-// Subscribe (pricing page CTA)
-POST /billing/checkout { plan: 'monthly' | 'annual' }
-  → { url }
-  → window.location = url                // Stripe-hosted Checkout
-     └─ success → ${WEB_URL}/billing/success?session_id=...
-          // poll GET /billing/subscription every ~3s until status ∈ {active, trialing}
-          // then refresh auth state (GET /auth/me) so plan flips to 'premium'
-     └─ cancel → ${WEB_URL}/billing/cancel
-          // no subscription was created; user stays free
+// Subscribe (pricing page CTA) — entirely client-side, no backend call.
+Paddle.Checkout.open({
+  items: [{ priceId, quantity: 1 }],
+  customer:   { email },              // pre-fill the signed-in user
+  customData: { userId },             // REQUIRED: links the sub to our user
+  settings:   { displayMode: 'overlay', variant: 'one-page', successUrl }
+})
+     └─ success → ${WEB_URL}/billing/success
+          // Paddle → POST /billing/webhook grants access (source of truth).
+          // Meanwhile the page polls GET /billing/subscription every ~3s
+          // until status ∈ {active, trialing}, then refreshes auth state
+          // (GET /auth/me) so plan flips to 'premium'.
+     └─ dismissed → user closes the overlay; nothing was created, stays free
 
 // Manage / cancel (billing settings page)
 POST /billing/portal
   → { url }
-  → window.location = url                // Stripe Customer Portal (cancel, card, invoices)
+  → window.location = url                // Paddle customer portal (cancel, card, invoices)
 
 // Read current state (billing settings page)
 GET /billing/subscription
-  → Subscription or 404 (= free)
+  → Subscription or null (= free)
 
 // Hard gate: server returns 403 PREMIUM_REQUIRED
 // → show paywall / upgrade modal regardless of FE plan state
@@ -2196,9 +2535,9 @@ it on every `GET /auth/me` call. The FE uses `plan === 'premium'` to show or
 hide UI elements, but always handles `403 PREMIUM_REQUIRED` from the server as
 the authoritative gate.
 
-**`BILLING_NOT_CONFIGURED`:** when the backend is running without Stripe keys
-(local dev, staging without billing), every `/billing/*` call returns this
-code. Guard: before rendering any billing UI, check that a prior call didn't
+**`BILLING_NOT_CONFIGURED`:** when the backend is running without Paddle keys
+(local dev, staging without billing), provider-backed `/billing/*` calls return this
+code. GET /billing/subscription continues to read the local mirror. Guard: before rendering any billing UI, check that a prior call didn't
 return this error; if it did, hide all upgrade/subscription UI silently.
 
 ### Session flow
@@ -2206,6 +2545,8 @@ return this error; if it did, hide all upgrade/subscription UI silently.
 - Exit button → `POST /sessions/:id/exit`.
 - "Continue studying" → `POST /sessions/:id/resume` then route into the study page.
 - Don't send `xp` to `/complete`; read it back from the response.
+- Review runs (`/review`) open no session while reviewing; they write one
+  completed session per deck touched at the end, sharing a `runId`.
 
 ### Pagination wiring
 Stash `nextCursor` per list view. "Load more" passes `?cursor=<nextCursor>`.

@@ -10,6 +10,9 @@ model User {
   emailVerifiedAt DateTime?
   xp              Int       @default(0)
   streak          Int       @default(0)
+  // Set once the user finished or skipped first-run (profile setup + "how it
+  // works"). null = genuinely new. Missing profile fields no longer imply "new".
+  onboardedAt     DateTime?
   createdAt       DateTime  @default(now())
   updatedAt       DateTime  @updatedAt
 
@@ -31,6 +34,7 @@ model User {
   aiUsage             AiUsage[]
   conversations       Conversation[]
   subscription        Subscription?
+  userDecks           UserDeck[]
 
   @@map("users")
 }
@@ -75,6 +79,9 @@ model StudySession {
   countsEasy      Int      @default(0)
   revisitCardIds  String[] @default([])
   durationMs      Int      @default(0)
+  // Groups the per-deck sessions written by one review run (client UUID). The
+  // +25 completion bonus is paid once per run; null for deck study.
+  runId           String?
   startedAt       DateTime @default(now())
   endedAt         DateTime?
   completedAt     DateTime @default(now())
@@ -85,5 +92,6 @@ model StudySession {
   deck Deck @relation(fields: [deckId], references: [id], onDelete: Cascade)
 
   @@index([userId, status])
+  @@index([userId, runId])
   @@map("study_sessions")
 }

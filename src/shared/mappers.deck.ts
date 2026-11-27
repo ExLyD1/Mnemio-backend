@@ -1,5 +1,6 @@
 import type { DeckModel } from '../../generated/prisma/models/Deck.js';
 import type { CardModel } from '../../generated/prisma/models/Card.js';
+import { isSubject, type Subject } from './subjects.js';
 
 export type DeckStats = {
     total: number; // = cardCount
@@ -21,10 +22,12 @@ export type PublicDeck = {
     cardCount: number;
     coverColor: string | null;
     glyph: string | null;
-    subject: string | null;
+    subject: Subject;
     featured: boolean;
     copyCount: number;
     sourceDeckId: string | null;
+    // Where the deck was imported from; null for decks made in Mnemio.
+    importedFrom: 'anki' | null;
     stats: DeckStats;
     createdAt: string;
     updatedAt: string;
@@ -80,6 +83,15 @@ export const buildStats = (
     return { total: cardCount, mastered, learning, new: newCount, due, masteredPct };
 };
 
+// .apkg imports keep the original Anki data under `sourceData.anki`.
+const importedFrom = (sourceData: DeckModel['sourceData']): 'anki' | null =>
+    sourceData !== null &&
+    typeof sourceData === 'object' &&
+    !Array.isArray(sourceData) &&
+    'anki' in sourceData
+        ? 'anki'
+        : null;
+
 export const toPublicDeck = (deck: DeckModel, stats?: DeckStats): PublicDeck => ({
     id: deck.id,
     ownerId: deck.authorId,
@@ -91,10 +103,13 @@ export const toPublicDeck = (deck: DeckModel, stats?: DeckStats): PublicDeck => 
     cardCount: deck.cardCount,
     coverColor: deck.coverColor,
     glyph: deck.glyph,
-    subject: deck.subject,
+    // Every write path validates; the guard only covers a row a hand-run SQL
+    // edit left invalid — never leak a non-taxonomy value.
+    subject: isSubject(deck.subject) ? deck.subject : 'other',
     featured: deck.featured,
     copyCount: deck.copyCount,
     sourceDeckId: deck.sourceDeckId,
+    importedFrom: importedFrom(deck.sourceData),
     stats: stats ?? zeroStats(deck.cardCount),
     createdAt: deck.createdAt.toISOString(),
     updatedAt: deck.updatedAt.toISOString(),
@@ -126,4 +141,24 @@ export const toPublicCard = (card: CardModel): PublicCard => ({
     position: card.position,
     createdAt: card.createdAt.toISOString(),
     updatedAt: card.updatedAt.toISOString(),
+});
+
+// `GET /library` item: a deck with its author, the REQUESTER's stats, and how
+// far the requester got in it.
+export type PublicLibraryDeck = PublicDeckWithAuthor & {
+    isOwner: boolean;
+    studiedCount: number;
+    lastStudiedAt: string | null;
+};
+
+export const toLibraryDeck = (
+    deck: DeckModel & { author: { id: string; username: string | null; fullName: string | null } },
+    viewerId: string,
+    stats: DeckStats | undefined,
+    progress: { studiedCount: number | null; lastStudiedAt: Date | null },
+): PublicLibraryDeck => ({
+    ...toPublicDeckWithAuthor(deck, stats),
+    isOwner: deck.authorId === viewerId,
+    studiedCount: progress.studiedCount ?? 0,
+    lastStudiedAt: progress.lastStudiedAt ? progress.lastStudiedAt.toISOString() : null,
 });

@@ -44,7 +44,10 @@ describe('analytics.service', () => {
         const analytics = await import('../src/services/analytics.service.js');
         analytics.initAnalytics();
 
-        expect(initMock).toHaveBeenCalledWith('mp_test_token', { secret: 'mp_secret' });
+        expect(initMock).toHaveBeenCalledWith('mp_test_token', {
+            host: 'api-eu.mixpanel.com',
+            secret: 'mp_secret',
+        });
 
         analytics.track('user-1', 'ai_cap_reached', {
             ai_feature: 'enrich_words',

@@ -9,6 +9,8 @@ import type {
     AiDeckDraft,
     AiImageInput,
     AiProvider,
+    ClassifySubjectInput,
+    DetectLanguagesInput,
     EnrichWordsEvent,
     EnrichWordsResult,
     GenerateDeckEvent,
@@ -22,6 +24,7 @@ import type {
 import { AiTooManyWordsError } from '../shared/errors.js';
 import { DEFAULT_TZ, computeStreak, tzDayKey } from './tz.js';
 import { normalizeLang } from '../shared/lang.js';
+import { resolveSubject } from '../shared/subjects.js';
 
 const selectProvider = (): AiProvider => {
     if (env.AI_PROVIDER === 'anthropic') {
@@ -56,20 +59,25 @@ export const prepareWords = (input: EnrichWordsInput): EnrichWordsInput => {
     return { ...input, words: unique };
 };
 
-export const enrichWords = async (
-    userId: string,
+// Unmetered: callers charge the limit that matches what the user sees (a new
+// deck vs. cards added to an existing one).
+export const fillCards = async (
     input: EnrichWordsInput,
     opts?: { onCard?: (event: EnrichWordsEvent) => void },
 ): Promise<EnrichWordsResult> => {
     const prepared = prepareWords(input);
-    if (prepared.words.length > env.AI_MAX_WORDS_PER_ENRICH) {
-        throw new AiTooManyWordsError(env.AI_MAX_WORDS_PER_ENRICH, prepared.words.length);
+    if (prepared.words.length > env.MIMI_MAX_WORDS_PER_REQUEST) {
+        throw new AiTooManyWordsError(env.MIMI_MAX_WORDS_PER_REQUEST, prepared.words.length);
     }
-    await budget.assertWithinBudget(userId, 'enrich');
-    const result = await provider.enrichWords(prepared, opts);
-    await budget.recordUse(userId, 'enrich');
-    return result;
+    return provider.enrichWords(prepared, opts);
 };
+
+// The word-list import fills cards the user then saves into a deck — one action.
+export const enrichWords = (
+    userId: string,
+    input: EnrichWordsInput,
+    opts?: { onCard?: (event: EnrichWordsEvent) => void },
+): Promise<EnrichWordsResult> => budget.metered(userId, 'action', () => fillCards(input, opts));
 
 // Definitions default to the user's native language, never a hardcoded 'en'
 // they didn't choose (the image dialog never sends sourceLanguage, so every
@@ -86,15 +94,23 @@ const resolveSourceLanguage = async (userId: string, requested?: string): Promis
 // mislabel (e.g. read "uk" as UK English) or name a detected language in full
 // ("German"). Only a detected target (image, no target requested) comes from
 // the model, normalized to a code.
-const withResolvedLangs = <T extends { sourceLanguage: string; targetLanguage: string }>(
+const withResolvedLangs = <
+    T extends { sourceLanguage: string; targetLanguage: string; subject?: string },
+>(
     deck: T,
     sourceLanguage: string,
     requestedTarget: string | undefined,
-): T => ({
-    ...deck,
-    sourceLanguage,
-    targetLanguage: requestedTarget ?? normalizeLang(deck.targetLanguage) ?? deck.targetLanguage,
-});
+): T => {
+    const targetLanguage =
+        requestedTarget ?? normalizeLang(deck.targetLanguage) ?? deck.targetLanguage;
+    return {
+        ...deck,
+        sourceLanguage,
+        targetLanguage,
+        // Always one of the fixed subjects, whatever the model returned.
+        subject: resolveSubject(deck.subject, sourceLanguage, targetLanguage),
+    };
+};
 
 const withResolvedHeader = (
     onEvent: ((event: GenerateDeckEvent) => void) | undefined,
@@ -109,67 +125,76 @@ const withResolvedHeader = (
                 : event,
         ));
 
-export const generateDeck = async (
+// Unmetered — see fillCards.
+export const draftDeck = async (
     userId: string,
     // `exclude` is internal-only (chat's add_cards passes the words already in
     // the deck); the HTTP schema never accepts it.
     input: GenerateDeckRequest & { exclude?: string[] },
     opts?: { onEvent?: (event: GenerateDeckEvent) => void },
 ): Promise<AiDeckDraft> => {
-    await budget.assertWithinBudget(userId, 'generate');
     const sourceLanguage = await resolveSourceLanguage(userId, input.sourceLanguage);
     const onEvent = withResolvedHeader(opts?.onEvent, sourceLanguage, input.targetLanguage);
     const draft = await provider.generateDeck(
         { ...input, sourceLanguage },
         onEvent ? { onEvent } : undefined,
     );
-    await budget.recordUse(userId, 'generate');
     return withResolvedLangs(draft, sourceLanguage, input.targetLanguage);
 };
 
+export const generateDeck = (
+    userId: string,
+    input: GenerateDeckRequest,
+    opts?: { onEvent?: (event: GenerateDeckEvent) => void },
+): Promise<AiDeckDraft> => budget.metered(userId, 'deck', () => draftDeck(userId, input, opts));
+
 // Result carries an optional `note` when the image had no readable/learnable
 // text — this is a normal outcome, not an error (empty cards, not a throw).
-export const deckFromImage = async (
+export const deckFromImage = (
     userId: string,
     input: DeckFromImageRequest & { image: AiImageInput },
     opts?: { onEvent?: (event: GenerateDeckEvent) => void },
-): Promise<{ draft: AiDeckDraft; note?: 'no_text' }> => {
-    await budget.assertWithinBudget(userId, 'image');
-    const sourceLanguage = await resolveSourceLanguage(userId, input.sourceLanguage);
-    const onEvent = withResolvedHeader(opts?.onEvent, sourceLanguage, input.targetLanguage);
-    const raw = await provider.deckFromImage(
-        { ...input, sourceLanguage },
-        onEvent ? { onEvent } : undefined,
-    );
-    await budget.recordUse(userId, 'image');
-    const draft = withResolvedLangs(raw, sourceLanguage, input.targetLanguage);
-    return draft.cards.length === 0 ? { draft, note: 'no_text' } : { draft };
-};
+): Promise<{ draft: AiDeckDraft; note?: 'no_text' }> =>
+    budget.metered(userId, 'deck', async () => {
+        const sourceLanguage = await resolveSourceLanguage(userId, input.sourceLanguage);
+        const onEvent = withResolvedHeader(opts?.onEvent, sourceLanguage, input.targetLanguage);
+        const raw = await provider.deckFromImage(
+            { ...input, sourceLanguage },
+            onEvent ? { onEvent } : undefined,
+        );
+        const draft = withResolvedLangs(raw, sourceLanguage, input.targetLanguage);
+        return draft.cards.length === 0 ? { draft, note: 'no_text' as const } : { draft };
+    });
 
-export const suggest = async (userId: string, input: SuggestInput, tz: string = DEFAULT_TZ) => {
-    await budget.assertWithinBudget(userId, 'suggest');
-    const [dueCount, days] = await Promise.all([
-        srsRepo.countDueCards(userId),
-        activityRepo.allDays(userId),
-    ]);
-    const streak = computeStreak(days, tzDayKey(new Date(), tz));
+export const suggest = (userId: string, input: SuggestInput, tz: string = DEFAULT_TZ) =>
+    budget.metered(userId, 'tip', async () => {
+        const [dueCount, days] = await Promise.all([
+            srsRepo.countDueCards(userId),
+            activityRepo.allDays(userId),
+        ]);
+        const streak = computeStreak(days, tzDayKey(new Date(), tz));
 
-    const args: {
-        context: SuggestInput['context'];
-        deckId?: string;
-        dueCount: number;
-        streak: number;
-    } = {
-        context: input.context,
-        dueCount,
-        streak,
-    };
-    if (input.deckId !== undefined) {
-        args.deckId = input.deckId;
-    }
-    const result = await provider.suggest(args);
-    await budget.recordUse(userId, 'suggest');
-    return result;
-};
+        const args: {
+            context: SuggestInput['context'];
+            deckId?: string;
+            dueCount: number;
+            streak: number;
+        } = {
+            context: input.context,
+            dueCount,
+            streak,
+        };
+        if (input.deckId !== undefined) {
+            args.deckId = input.deckId;
+        }
+        return provider.suggest(args);
+    });
+
+// Unmetered and unbudgeted (spec 002): a one-enum answer from the cheapest
+// model, so the premium gate and the daily caps never see it.
+export const classifySubject = (input: ClassifySubjectInput) => provider.classifySubject(input);
+
+// Backfill script only — unmetered, like classifySubject.
+export const detectLanguages = (input: DetectLanguagesInput) => provider.detectLanguages(input);
 
 export const providerName = (): string => provider.name;

@@ -10,7 +10,11 @@
 // the assistant message; on failure we send the reason to the model as a
 // tool_result so it can apologise rather than 500-ing the request.
 
+import * as writes from '../repositories/chat-tools.repository.js';
+import * as achievements from './achievements.service.js';
+import * as milestone from './milestone.service.js';
 import * as aiService from './ai.service.js';
+import * as budget from './ai.budget.service.js';
 import * as decksService from './decks.service.js';
 import * as cardsService from './cards.service.js';
 import * as decksRepo from '../repositories/decks.repository.js';
@@ -19,7 +23,15 @@ import type { AiCardDraft } from './ai.provider.js';
 import type { ChatAttachment } from '../shared/mappers.chat.js';
 import { AppError } from '../shared/errors.js';
 import type { CreateCardInput } from '../schemas/card.schema.js';
-import { langDisplayName, normalizeLang } from '../shared/lang.js';
+import { SUPPORTED_LANG_LIST, langDisplayName, normalizeLang } from '../shared/lang.js';
+import {
+    SUBJECTS,
+    inferSubject,
+    matchSubjectKeywords,
+    normalizeSubject,
+    type Subject,
+    type SubjectSource,
+} from '../shared/subjects.js';
 
 // ---------- Public types ----------
 
@@ -32,6 +44,10 @@ export type CreateDeckToolInput = {
     title?: string;
     wordsLanguage?: string;
     definitionsLanguage?: string;
+    // Picked by the model in the same call (enum-constrained, spec 002).
+    // `targetLanguage` is the preferred spelling of `wordsLanguage`.
+    subject?: string;
+    targetLanguage?: string;
     count?: number;
 };
 
@@ -115,6 +131,24 @@ export const CREATE_DECK_TOOL_DEF = {
                 description:
                     'ISO 639-1 code of the language the user already KNOWS — ' +
                     'the language of the definitions and translations (e.g. "uk").',
+            },
+            subject: {
+                type: 'string' as const,
+                enum: [...SUBJECTS],
+                description:
+                    'The ONE subject the deck belongs to. "languages" when the ' +
+                    'cards are words/phrases of a language to learn; otherwise ' +
+                    'the field of knowledge (medicine, science, math, ' +
+                    'technology, humanities, social, business, law, arts, ' +
+                    'test-prep); "other" if none fits. Always pass it.',
+            },
+            targetLanguage: {
+                type: 'string' as const,
+                enum: [...SUPPORTED_LANG_LIST],
+                description:
+                    'ISO 639-1 code of the language of the words on the cards ' +
+                    '(same meaning as wordsLanguage — prefer this field). Pass it ' +
+                    'whenever the conversation settles it.',
             },
             count: { type: 'integer' as const, minimum: 3, maximum: 20 },
         },
@@ -266,17 +300,55 @@ const cardFromDraft = (c: AiCardDraft): CreateCardInput => ({
     ...(c.difficulty ? { difficulty: c.difficulty } : {}),
 });
 
+// The subject the chat model chose in the create_deck call. Anything it left
+// out or got wrong falls back to the rules (keywords in the title, then the
+// language heuristic) — never a second AI call.
+const deckSubject = (
+    modelSubject: string | undefined,
+    meta: { title: string; description?: string; sourceLanguage: string; targetLanguage: string },
+): { subject: Subject; subjectSource: SubjectSource } => {
+    const fromModel = normalizeSubject(modelSubject);
+    if (fromModel) {
+        return { subject: fromModel, subjectSource: 'ai' };
+    }
+    return {
+        subject:
+            matchSubjectKeywords(`${meta.title} ${meta.description ?? ''}`) ??
+            inferSubject(meta.sourceLanguage, meta.targetLanguage),
+        subjectSource: 'rules',
+    };
+};
+
 const persistDeck = async (
     userId: string,
-    meta: { title: string; description?: string; sourceLanguage: string; targetLanguage: string },
+    meta: {
+        title: string;
+        description?: string;
+        sourceLanguage: string;
+        targetLanguage: string;
+        subject: Subject;
+        subjectSource: SubjectSource;
+    },
     cards: AiCardDraft[],
+    assistantMessageId?: string,
 ): Promise<{ attachment: ChatAttachment; words: string[] }> => {
-    const deck = await decksService.create(userId, {
-        title: meta.title,
-        description: meta.description ?? '',
-        sourceLanguage: meta.sourceLanguage,
-        targetLanguage: meta.targetLanguage,
-    });
+    if (assistantMessageId) {
+        const attachment = await writes.writeDeck({ userId, assistantMessageId, meta, cards });
+        void milestone.checkFirstDeck(userId);
+        await achievements.evaluate(userId, 'card_create').catch(() => []);
+        return { attachment, words: cards.map((c) => c.word) };
+    }
+    const deck = await decksService.create(
+        userId,
+        {
+            title: meta.title,
+            description: meta.description ?? '',
+            sourceLanguage: meta.sourceLanguage,
+            targetLanguage: meta.targetLanguage,
+            subject: meta.subject,
+        },
+        { subjectSource: meta.subjectSource },
+    );
     await cardsService.bulkCreate(userId, deck.id, {
         cards: cards.map(cardFromDraft),
     });
@@ -337,6 +409,19 @@ const resolveTitle = (params: {
     return title.length > TITLE_MAX ? `${title.slice(0, TITLE_MAX - 1).trimEnd()}…` : title;
 };
 
+// Mimi must not create a second deck with a name the user already has: «Школа» → «Школа 2».
+// shortcut: only the 500 most recent decks are checked (listDeckTitles cap), and two
+// simultaneous creates can still pick the same number; upgrade to a DB unique index if it matters.
+const uniqueTitle = async (userId: string, title: string): Promise<string> => {
+    const taken = new Set((await decksRepo.listDeckTitles(userId)).map((d) => compareKey(d.title)));
+    let candidate = title;
+    for (let n = 2; taken.has(compareKey(candidate)); n += 1) {
+        const suffix = ` ${n}`;
+        candidate = `${title.slice(0, TITLE_MAX - suffix.length).trimEnd()}${suffix}`;
+    }
+    return candidate;
+};
+
 // Friendly fallback title when the user gave words but no title hint.
 const titleForWordList = (input: CreateDeckToolInput, targetLanguage: string): string => {
     if (input.topic) {
@@ -359,13 +444,14 @@ const isDraftAcceptable = (cards: AiCardDraft[], requestedCount?: number): boole
     return cards.length >= min;
 };
 
-// Wraps aiService.generateDeck with one deterministic retry if the draft
-// fails the sanity check above (e.g. the provider returned zero cards).
-const generateDeckWithRetry = async (
+// Wraps aiService.draftDeck with one deterministic retry if the draft fails the
+// sanity check above (e.g. the provider returned zero cards). Unmetered — the
+// tool charges once for what the user gets, however many drafts it took.
+export const generateDeckWithRetry = async (
     userId: string,
-    params: Parameters<typeof aiService.generateDeck>[1],
+    params: Parameters<typeof aiService.draftDeck>[1],
 ) => {
-    const first = await aiService.generateDeck(userId, params);
+    const first = await aiService.draftDeck(userId, params);
     if (isDraftAcceptable(first.cards, params.count)) {
         return first;
     }
@@ -375,8 +461,97 @@ const generateDeckWithRetry = async (
         requestedCount: params.count,
         got: first.cards.length,
     });
-    const retry = await aiService.generateDeck(userId, params);
+    const retry = await aiService.draftDeck(userId, params);
     return isDraftAcceptable(retry.cards, params.count) ? retry : first;
+};
+
+const buildDeck = async (
+    userId: string,
+    input: CreateDeckToolInput,
+    p: {
+        words: string[] | null;
+        topic: string | null;
+        sourceLanguage: string;
+        targetLanguage: string;
+    },
+    ctx: { userMessage?: string; signal?: AbortSignal; assistantMessageId?: string },
+): Promise<ToolResult> => {
+    const { words, topic, sourceLanguage, targetLanguage } = p;
+    if (words) {
+        const enriched = await aiService.fillCards({ words, sourceLanguage, targetLanguage });
+        const title = await uniqueTitle(
+            userId,
+            resolveTitle({
+                modelTitle: input.title,
+                userMessage: ctx.userMessage,
+                fallback: titleForWordList(input, targetLanguage),
+            }),
+        );
+        ctx.signal?.throwIfAborted();
+        const persisted = await persistDeck(
+            userId,
+            {
+                title,
+                sourceLanguage,
+                targetLanguage,
+                ...deckSubject(input.subject, { title, sourceLanguage, targetLanguage }),
+            },
+            enriched.cards,
+            ctx.assistantMessageId,
+        );
+        // eslint-disable-next-line no-console
+        console.log('[chat.tools] create_deck persisted', {
+            deckId: persisted.attachment.deckId,
+            cardCount: persisted.words.length,
+            firstWords: persisted.words.slice(0, 10),
+        });
+        return { ok: true, ...persisted };
+    }
+
+    // topic branch — `words` is null here, so the caller's guard means topic is set
+    const draft = await generateDeckWithRetry(userId, {
+        topic: topic ?? '',
+        sourceLanguage,
+        targetLanguage,
+        ...(input.count ? { count: input.count } : {}),
+    });
+    ctx.signal?.throwIfAborted();
+    const topicTitle = await uniqueTitle(
+        userId,
+        resolveTitle({
+            modelTitle: input.title ?? draft.title,
+            userMessage: ctx.userMessage,
+            fallback: DEFAULT_TITLE_FALLBACK,
+        }),
+    );
+    const persisted = await persistDeck(
+        userId,
+        {
+            title: topicTitle,
+            description: draft.description,
+            ...deckSubject(input.subject, {
+                title: topicTitle,
+                description: draft.description,
+                sourceLanguage,
+                targetLanguage,
+            }),
+            // The resolved pair is authoritative — it is what the prompt
+            // told the model to write in. Don't let the model's own echo of
+            // the languages (draft.sourceLanguage/targetLanguage) override
+            // it: it can mislabel, e.g. read "uk" as UK English.
+            sourceLanguage,
+            targetLanguage,
+        },
+        draft.cards,
+        ctx.assistantMessageId,
+    );
+    // eslint-disable-next-line no-console
+    console.log('[chat.tools] create_deck persisted', {
+        deckId: persisted.attachment.deckId,
+        cardCount: persisted.words.length,
+        firstWords: persisted.words.slice(0, 10),
+    });
+    return { ok: true, ...persisted };
 };
 
 export const runCreateDeck = async (
@@ -384,7 +559,7 @@ export const runCreateDeck = async (
     input: CreateDeckToolInput,
     userLangs: UserLanguages,
     locale?: string | null,
-    ctx: { userMessage?: string } = {},
+    ctx: { userMessage?: string; signal?: AbortSignal; assistantMessageId?: string } = {},
 ): Promise<ToolResult> => {
     // Require at least one of words/topic — the JSON schema is loose so the
     // model doesn't get confused by oneOf, but we tighten here.
@@ -397,8 +572,17 @@ export const runCreateDeck = async (
         };
     }
 
+    // `targetLanguage` (enum) is the preferred spelling; `wordsLanguage` stays
+    // accepted. Use whichever the resolver can read, so a stray value in one
+    // doesn't hide a good one in the other.
+    const wordsLanguage =
+        [input.targetLanguage, input.wordsLanguage].find(
+            (l) => l !== undefined && normalizeLang(l) !== null,
+        ) ??
+        input.targetLanguage ??
+        input.wordsLanguage;
     const langs = resolveDeckLanguages({
-        wordsLanguage: input.wordsLanguage,
+        wordsLanguage,
         definitionsLanguage: input.definitionsLanguage,
         userLangs,
         locale,
@@ -410,7 +594,7 @@ export const runCreateDeck = async (
         wordsCount: input.words?.length ?? 0,
         topic: input.topic,
         locale,
-        requested: { words: input.wordsLanguage, definitions: input.definitionsLanguage },
+        requested: { words: wordsLanguage, definitions: input.definitionsLanguage },
         profile: userLangs,
         resolved: langs.ok
             ? { sourceLanguage: langs.sourceLanguage, targetLanguage: langs.targetLanguage }
@@ -423,63 +607,9 @@ export const runCreateDeck = async (
     const { sourceLanguage, targetLanguage } = langs;
 
     try {
-        if (words) {
-            const enriched = await aiService.enrichWords(userId, {
-                words,
-                sourceLanguage,
-                targetLanguage,
-            });
-            const title = resolveTitle({
-                modelTitle: input.title,
-                userMessage: ctx.userMessage,
-                fallback: titleForWordList(input, targetLanguage),
-            });
-            const persisted = await persistDeck(
-                userId,
-                { title, sourceLanguage, targetLanguage },
-                enriched.cards,
-            );
-            // eslint-disable-next-line no-console
-            console.log('[chat.tools] create_deck persisted', {
-                deckId: persisted.attachment.deckId,
-                cardCount: persisted.words.length,
-                firstWords: persisted.words.slice(0, 10),
-            });
-            return { ok: true, ...persisted };
-        }
-
-        // topic branch — `words` is null here, so the guard above means topic is set
-        const draft = await generateDeckWithRetry(userId, {
-            topic: topic ?? '',
-            sourceLanguage,
-            targetLanguage,
-            ...(input.count ? { count: input.count } : {}),
-        });
-        const persisted = await persistDeck(
-            userId,
-            {
-                title: resolveTitle({
-                    modelTitle: input.title ?? draft.title,
-                    userMessage: ctx.userMessage,
-                    fallback: DEFAULT_TITLE_FALLBACK,
-                }),
-                description: draft.description,
-                // The resolved pair is authoritative — it is what the prompt
-                // told the model to write in. Don't let the model's own echo of
-                // the languages (draft.sourceLanguage/targetLanguage) override
-                // it: it can mislabel, e.g. read "uk" as UK English.
-                sourceLanguage,
-                targetLanguage,
-            },
-            draft.cards,
+        return await budget.metered(userId, 'deck', () =>
+            buildDeck(userId, input, { words, topic, sourceLanguage, targetLanguage }, ctx),
         );
-        // eslint-disable-next-line no-console
-        console.log('[chat.tools] create_deck persisted', {
-            deckId: persisted.attachment.deckId,
-            cardCount: persisted.words.length,
-            firstWords: persisted.words.slice(0, 10),
-        });
-        return { ok: true, ...persisted };
     } catch (err) {
         return toFailure(err);
     }
@@ -546,7 +676,7 @@ export const runAddCards = async (
     userId: string,
     deckId: string,
     input: AddCardsToolInput,
-    ctx: { userMessage?: string } = {},
+    ctx: { userMessage?: string; signal?: AbortSignal; assistantMessageId?: string } = {},
 ): Promise<ToolResult> => {
     const words = input.words && input.words.length > 0 ? input.words : null;
     const topic = input.topic?.trim() ? input.topic : null;
@@ -590,80 +720,111 @@ export const runAddCards = async (
         let skipped: string[] = [];
         let drafts: AiCardDraft[];
 
-        if (words) {
-            const fresh = words.filter((w) => !existingKeys.has(compareKey(w)));
-            skipped = words.filter((w) => existingKeys.has(compareKey(w)));
-            if (fresh.length === 0) {
+        const fresh = words ? words.filter((w) => !existingKeys.has(compareKey(w))) : null;
+        if (words && fresh?.length === 0) {
+            return {
+                ok: false,
+                reason: 'ALL_DUPLICATES',
+                details: { deck: deck.title, skipped: words },
+            };
+        }
+
+        // Charged as one action — reserved before any AI spend, given back
+        // unless cards were actually added.
+        await budget.reserve(userId, 'action');
+        let added = false;
+        try {
+            if (words && fresh) {
+                skipped = words.filter((w) => existingKeys.has(compareKey(w)));
+                drafts = (
+                    await aiService.fillCards({
+                        words: fresh,
+                        sourceLanguage,
+                        targetLanguage,
+                    })
+                ).cards;
+            } else {
+                drafts = (
+                    await generateDeckWithRetry(userId, {
+                        topic: topic ?? '',
+                        sourceLanguage,
+                        targetLanguage,
+                        ...(input.count ? { count: input.count } : {}),
+                        // The model can't see the deck, so it happily re-generates
+                        // words that are already in it.
+                        exclude: existing.map((c) => c.word),
+                    })
+                ).cards;
+            }
+
+            // Final net: catches duplicates the generator produced anyway, and any
+            // the enrich step renamed.
+            const seen = new Set(existingKeys);
+            const cards: AiCardDraft[] = [];
+            for (const c of drafts) {
+                const key = compareKey(c.word);
+                if (seen.has(key)) {
+                    skipped.push(c.word);
+                    continue;
+                }
+                seen.add(key);
+                cards.push(c);
+            }
+            if (cards.length === 0) {
                 return {
                     ok: false,
                     reason: 'ALL_DUPLICATES',
                     details: { deck: deck.title, skipped },
                 };
             }
-            drafts = (
-                await aiService.enrichWords(userId, {
-                    words: fresh,
-                    sourceLanguage,
-                    targetLanguage,
-                })
-            ).cards;
-        } else {
-            drafts = (
-                await generateDeckWithRetry(userId, {
-                    topic: topic ?? '',
-                    sourceLanguage,
-                    targetLanguage,
-                    ...(input.count ? { count: input.count } : {}),
-                    // The model can't see the deck, so it happily re-generates
-                    // words that are already in it.
-                    exclude: existing.map((c) => c.word),
-                })
-            ).cards;
-        }
 
-        // Final net: catches duplicates the generator produced anyway, and any
-        // the enrich step renamed.
-        const seen = new Set(existingKeys);
-        const cards: AiCardDraft[] = [];
-        for (const c of drafts) {
-            const key = compareKey(c.word);
-            if (seen.has(key)) {
-                skipped.push(c.word);
-                continue;
+            ctx.signal?.throwIfAborted();
+            if (ctx.assistantMessageId) {
+                const attachment = await writes.writeDeck({
+                    userId,
+                    assistantMessageId: ctx.assistantMessageId,
+                    deckId,
+                    meta: { title: deck.title, sourceLanguage, targetLanguage },
+                    cards,
+                    skippedCount: skipped.length,
+                });
+                await achievements.evaluate(userId, 'card_create').catch(() => []);
+                added = true;
+                return {
+                    ok: true,
+                    attachment,
+                    words: cards.map((c) => c.word),
+                    ...(skipped.length > 0 ? { skipped } : {}),
+                };
             }
-            seen.add(key);
-            cards.push(c);
-        }
-        if (cards.length === 0) {
+            await cardsService.bulkCreate(userId, deckId, {
+                cards: cards.map(cardFromDraft),
+            });
+
+            added = true;
+            // Re-read for the deck's new total (bulkCreate recomputes cardCount).
+            const updated = await decksRepo.findDeckById(deckId, userId);
             return {
-                ok: false,
-                reason: 'ALL_DUPLICATES',
-                details: { deck: deck.title, skipped },
+                ok: true,
+                attachment: {
+                    type: 'deck',
+                    deckId,
+                    title: deck.title,
+                    cardCount: updated?.cardCount ?? cards.length,
+                    action: 'appended',
+                    addedCount: cards.length,
+                    ...(skipped.length > 0 ? { skippedCount: skipped.length } : {}),
+                    sourceLanguage,
+                    targetLanguage,
+                },
+                words: cards.map((c) => c.word),
+                ...(skipped.length > 0 ? { skipped } : {}),
             };
+        } finally {
+            if (!added) {
+                await budget.release(userId, 'action');
+            }
         }
-
-        await cardsService.bulkCreate(userId, deckId, {
-            cards: cards.map(cardFromDraft),
-        });
-
-        // Re-read for the deck's new total (bulkCreate recomputes cardCount).
-        const fresh = await decksRepo.findDeckById(deckId, userId);
-        return {
-            ok: true,
-            attachment: {
-                type: 'deck',
-                deckId,
-                title: deck.title,
-                cardCount: fresh?.cardCount ?? cards.length,
-                action: 'appended',
-                addedCount: cards.length,
-                ...(skipped.length > 0 ? { skippedCount: skipped.length } : {}),
-                sourceLanguage,
-                targetLanguage,
-            },
-            words: cards.map((c) => c.word),
-            ...(skipped.length > 0 ? { skipped } : {}),
-        };
     } catch (err) {
         return toFailure(err);
     }

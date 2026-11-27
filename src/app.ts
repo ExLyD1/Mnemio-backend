@@ -7,6 +7,7 @@ import fastifyStatic from '@fastify/static';
 import { env } from './config/env.js';
 import { prisma } from './db/prisma.js';
 import { registerCleanupJob } from './jobs/cleanup.job.js';
+import { registerTrialEndingJob } from './jobs/trial-ending.job.js';
 import { registerErrorHandler } from './plugins/error-handler.js';
 import { initSentry } from './plugins/sentry.js';
 import { initAnalytics } from './services/analytics.service.js';
@@ -22,6 +23,7 @@ import dashboardRoutes from './routes/dashboard.routes.js';
 import achievementsRoutes from './routes/achievements.routes.js';
 import statsRoutes from './routes/stats.routes.js';
 import discoverRoutes from './routes/discover.routes.js';
+import libraryRoutes from './routes/library.routes.js';
 import publicRoutes from './routes/public.routes.js';
 import aiRoutes from './routes/ai.routes.js';
 import importsRoutes from './routes/imports.routes.js';
@@ -142,6 +144,7 @@ export const buildApp = async (): Promise<FastifyInstance> => {
             await api.register(achievementsRoutes);
             await api.register(statsRoutes);
             await api.register(discoverRoutes);
+            await api.register(libraryRoutes);
             await api.register(publicRoutes);
             await api.register(aiRoutes);
             await api.register(importsRoutes);
@@ -153,6 +156,12 @@ export const buildApp = async (): Promise<FastifyInstance> => {
     );
 
     const stopCleanup = registerCleanupJob(fastify.log);
+    const stopTrialEnding = registerTrialEndingJob(fastify.log);
+    if (stopTrialEnding) {
+        fastify.addHook('onClose', async () => {
+            stopTrialEnding();
+        });
+    }
     if (stopCleanup) {
         fastify.addHook('onClose', async () => {
             stopCleanup();
