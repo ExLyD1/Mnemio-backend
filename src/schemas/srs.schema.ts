@@ -62,3 +62,5 @@ export const progressQuerySchema = z.object({
 export type RateInput = z.infer<typeof rateSchema>;
 export type DueQuery = z.infer<typeof dueQuerySchema>;
 export type ProgressQuery = z.infer<typeof progressQuerySchema>;
+
+export const deckProgressParamsSchema = z.object({ deckId: z.string().uuid() });

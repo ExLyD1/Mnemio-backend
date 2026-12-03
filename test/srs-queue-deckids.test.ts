@@ -169,9 +169,41 @@ describe('srs.service / queue byDeck', () => {
             { deckId: A, deckTitle: 'Alpha', coverColor: null, glyph: null, due: 2 },
         ]);
         expect((await queue('u1', parse({}))).byDeck).toEqual([
-            { deckId: B, deckTitle: 'Beta', coverColor: 'teal', glyph: '🐝', due: 7 },
-            { deckId: A, deckTitle: 'Alpha', coverColor: null, glyph: null, due: 2 },
+            {
+                deckId: B,
+                deckTitle: 'Beta',
+                coverColor: 'teal',
+                glyph: '🐝',
+                due: 7,
+                nextDueAt: null,
+            },
+            {
+                deckId: A,
+                deckTitle: 'Alpha',
+                coverColor: null,
+                glyph: null,
+                due: 2,
+                nextDueAt: null,
+            },
         ]);
+    });
+
+    it('lists studied decks with nothing due, with their next review date', async () => {
+        const next = new Date('2026-12-04T09:00:00.000Z');
+        mockedSrs.dueByDeck.mockResolvedValue([
+            {
+                deckId: A,
+                deckTitle: 'Alpha',
+                coverColor: null,
+                glyph: null,
+                due: 0,
+                nextReviewAt: next,
+            },
+        ]);
+        expect((await queue('u1', parse({}))).byDeck[0]).toMatchObject({
+            due: 0,
+            nextDueAt: '2026-12-04T09:00:00.000Z',
+        });
     });
 
     it('coerces a driver bigint count to a number', async () => {
