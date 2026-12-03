@@ -4,6 +4,7 @@ import {
     dueQuerySchema,
     queueQuerySchema,
     progressQuerySchema,
+    deckProgressParamsSchema,
 } from '../schemas/srs.schema.js';
 import * as srsService from '../services/srs.service.js';
 import { requestTz } from '../shared/request-tz.js';
@@ -34,4 +35,9 @@ export const progress = async (request: FastifyRequest, reply: FastifyReply) => 
     const query = progressQuerySchema.parse(request.query);
     const items = await srsService.progress(request.currentUser.sub, query.limit ?? 2000);
     reply.send({ items });
+};
+
+export const resetDeck = async (request: FastifyRequest, reply: FastifyReply) => {
+    const { deckId } = deckProgressParamsSchema.parse(request.params);
+    reply.send(await srsService.resetDeck(request.currentUser.sub, deckId));
 };

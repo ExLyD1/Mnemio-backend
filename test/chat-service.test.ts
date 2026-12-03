@@ -24,6 +24,7 @@ vi.mock('../src/repositories/chat.repository.js', () => ({
 }));
 vi.mock('../src/repositories/decks.repository.js', () => ({
     findDeckById: vi.fn(),
+    listDeckTitles: vi.fn(),
 }));
 vi.mock('../src/repositories/preferences.repository.js', () => ({
     findOrCreate: vi.fn(),
@@ -102,6 +103,7 @@ const usage = (overrides: Record<string, { used: number; cap: number; remaining:
 
 beforeEach(() => {
     vi.resetAllMocks();
+    mockedDecksRepo.listDeckTitles.mockResolvedValue([]);
     __setProviderForTesting(null);
     setProfile(null, []);
     claim();
@@ -263,6 +265,9 @@ describe('chat.service / sendMessage', () => {
             }) as never,
         );
         // Owned deck → deckCtx is built.
+        mockedDecksRepo.listDeckTitles.mockResolvedValue([
+            { id: 'deck-9', title: 'My French deck' },
+        ] as never);
         mockedDecksRepo.findDeckById.mockResolvedValue({
             id: 'deck-9',
             authorId: 'u',
@@ -318,7 +323,57 @@ describe('chat.service / sendMessage', () => {
         expect(result.assistantMessage.content).toBe('Added 2 cards to your deck.');
     });
 
-    it('does NOT expose add_cards when no deckId is supplied', async () => {
+    it('offers add_cards with no open deck when the user owns decks, and lists their titles', async () => {
+        mockedRepo.findConversation.mockResolvedValue(conversationRow() as never);
+        mockedRepo.countUserMessages.mockResolvedValue(1);
+        mockedRepo.lastTurnsForModel.mockResolvedValue([]);
+        mockedRepo.finalizeAssistantMessage.mockResolvedValue(
+            messageRow({ id: 'ai-msg', role: 'assistant', content: 'ok' }) as never,
+        );
+        mockedDecksRepo.listDeckTitles.mockResolvedValue([
+            { id: 'd1', title: 'Німецькі вирази B2' },
+            { id: 'd2', title: 'OSD B2 Schreiben' },
+        ] as never);
+        let seenToolNames: string[] = [];
+        let seenPrompt = '';
+        __setProviderForTesting(
+            buildProvider(async (input): Promise<ChatResult> => {
+                seenToolNames = (input.tools?.defs ?? []).map((d) => d.name);
+                seenPrompt = input.systemPrompt;
+                return { content: 'ok', tokensInput: 0, tokensOutput: 0 };
+            }),
+        );
+
+        await sendMessage('u', 'c', 'add these to my decks', () => undefined);
+
+        expect(seenToolNames).toContain('add_cards');
+        expect(seenPrompt).toContain('«Німецькі вирази B2»');
+        expect(seenPrompt).toContain('«OSD B2 Schreiben»');
+    });
+
+    it('never saves a "cards added" claim when no tool actually wrote anything', async () => {
+        mockedRepo.findConversation.mockResolvedValue(conversationRow() as never);
+        mockedRepo.countUserMessages.mockResolvedValue(1);
+        mockedRepo.lastTurnsForModel.mockResolvedValue([]);
+        mockedRepo.finalizeAssistantMessage.mockImplementation(
+            async (args) =>
+                messageRow({ id: 'ai-msg', role: 'assistant', content: args.content }) as never,
+        );
+        __setProviderForTesting(
+            buildProvider(async () => ({
+                content: 'До «OSD B2 Schreiben» додав 4 картки. Готово!',
+                tokensInput: 1,
+                tokensOutput: 1,
+            })),
+        );
+
+        const result = await sendMessage('u', 'c', 'додай', () => undefined, { locale: 'uk' });
+
+        expect(result.assistantMessage.content).not.toContain('додав 4');
+        expect(result.assistantMessage.content).toContain('нічого не зберегла');
+    });
+
+    it('does NOT expose add_cards when the user owns no decks', async () => {
         mockedRepo.findConversation.mockResolvedValue(conversationRow() as never);
         mockedRepo.countUserMessages.mockResolvedValue(1);
         mockedRepo.lastTurnsForModel.mockResolvedValue([]);

@@ -7,11 +7,16 @@ export const findUserByEmail = (email: string) =>
 
 export const findUserById = (id: string) => prisma.user.findUnique({ where: { id } });
 
-export const createUser = (data: { email: string; passwordHash: string | null }) =>
+export const createUser = (data: {
+    email: string;
+    passwordHash: string | null;
+    username?: string | null;
+}) =>
     prisma.user.create({
         data: {
             email: data.email.toLowerCase(),
             passwordHash: data.passwordHash,
+            username: data.username ?? null,
         },
     });
 
@@ -115,13 +120,18 @@ export const createOAuthIdentity = (data: {
 
 // Creates an OAuth-origin user — email pre-verified (Google already confirmed
 // it), no password hash (they'll sign in via Google going forward).
-export const createOAuthUser = (data: { email: string; fullName?: string | null }) =>
+export const createOAuthUser = (data: {
+    email: string;
+    fullName?: string | null;
+    username?: string | null;
+}) =>
     prisma.user.create({
         data: {
             email: data.email.toLowerCase(),
             passwordHash: null,
             emailVerifiedAt: new Date(),
             fullName: data.fullName ?? null,
+            username: data.username ?? null,
         },
     });
 

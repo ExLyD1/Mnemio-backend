@@ -7,6 +7,7 @@ import {
     registerSchema,
     loginSchema,
     verifyEmailSchema,
+    emailCodeSchema,
     resendOtpSchema,
 } from '../schemas/auth.schema.js';
 import { AppError, BadRequestError } from '../shared/errors.js';
@@ -43,6 +44,11 @@ export const verifyEmail = async (request: FastifyRequest, reply: FastifyReply) 
     const input = verifyEmailSchema.parse(request.body);
     const result = await authService.verifyEmail(request.server, input, ctxOf(request));
     sendAuthResult(reply, result);
+};
+
+export const emailCode = async (request: FastifyRequest, reply: FastifyReply) => {
+    const input = emailCodeSchema.parse(request.body);
+    reply.send(await authService.requestEmailCode(input, ctxOf(request)));
 };
 
 export const resendOtp = async (request: FastifyRequest, reply: FastifyReply) => {

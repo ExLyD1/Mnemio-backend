@@ -51,7 +51,13 @@ export const rate = async (
     // studying the same shared deck keep fully independent SRS — a viewer's
     // ratings never touch the owner's progress. Private decks stay 403 for
     // non-owners, which also re-locks the moment isPublic flips to false.
+    const t0 = Date.now();
+    const marks: Record<string, number> = {};
+    const mark = (step: string) => {
+        marks[step] = Date.now() - t0;
+    };
     const card = await cardsRepo.findCardWithOwner(input.cardId);
+    mark('card');
     if (!card) {
         throw new NotFoundError('CARD_NOT_FOUND', 'Card not found');
     }
@@ -61,6 +67,7 @@ export const rate = async (
 
     const now = new Date();
     const existing = await srsRepo.findProgress(ownerId, input.cardId);
+    mark('progress');
     const next = scheduleAnswer(input.cardId, existing, input.rating, now, tz);
     const saved = await srsRepo.upsertProgress({
         userId: ownerId,
@@ -68,6 +75,7 @@ export const rate = async (
         ...next,
         masteredAt: resolveMasteredAt(existing?.masteredAt ?? null, next.repetitions, now),
     });
+    mark('upsert');
 
     // The deck now counts as one the rater is learning (library). Side effect
     // only — see user-decks.service.
@@ -82,6 +90,12 @@ export const rate = async (
         });
 
     const newAchievements = await achievementsService.evaluate(ownerId, 'rate').catch(() => []);
+    mark('achievements');
+    // Temporary probe for the 20 s+ ratings seen in prod: log where the time went.
+    if (Date.now() - t0 > 1000) {
+        // eslint-disable-next-line no-console
+        console.warn('[srs.rate] slow', { total: Date.now() - t0, ...marks });
+    }
 
     // Only a brand-new progress row can be the user's first-ever review; skip
     // the probe on re-reviews of an already-seen card so it can't double-fire.
@@ -100,6 +114,11 @@ export const rate = async (
         previews: intraday ? previewsFor(input.cardId, saved, saved.nextReviewAt, tz) : null,
     };
 };
+
+// The daily allowance can't go below 0, but an explicit "+N more" always adds N
+// on top — otherwise cards already pulled in by an earlier "+N" today cancel it.
+export const newCardLimit = (introducedToday: number, extraNew: number): number =>
+    Math.max(0, SRS_DEFAULTS.newPerDay - introducedToday) + extraNew;
 
 export type DueCardDto = {
     cardId: string;
@@ -159,7 +178,7 @@ export const queue = async (userId: string, query: QueueQuery, tz: string = DEFA
     const today = rollover(dayNumber(now, tz), tz);
     const scope: DeckScope = deckIds ?? deckId;
     const introduced = await srsRepo.newIntroducedToday(userId, scope, today);
-    const newLimit = Math.max(0, SRS_DEFAULTS.newPerDay - introduced + extraNew);
+    const newLimit = newCardLimit(introduced, extraNew);
     const ahead = new Date(now.getTime() + SRS_DEFAULTS.learnAheadMinutes * 60_000);
     const [data, byDeck] = await Promise.all([
         srsRepo.queueData(
@@ -215,6 +234,11 @@ export const queue = async (userId: string, query: QueueQuery, tz: string = DEFA
         byDeck: byDeck.map(toPublicDeckDue),
     };
 };
+
+/** Remove a deck from Practice: deletes only this user's progress rows for it. */
+export const resetDeck = async (userId: string, deckId: string) => ({
+    deleted: await srsRepo.deleteDeckProgress(userId, deckId),
+});
 
 export const due = async (ownerId: string, limit = 50): Promise<DueCardDto[]> => {
     const rows = await srsRepo.findDueCards(ownerId, limit);

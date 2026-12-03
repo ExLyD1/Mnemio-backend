@@ -111,11 +111,14 @@ export const evaluate = async (
         return [];
     }
 
-    const [unlocks, stats] = await Promise.all([
-        repo.findUserAchievements(userId),
-        collectStats(userId),
-    ]);
+    // Every rating calls this: skip the five stat counts once all the
+    // achievements for this trigger are already earned.
+    const unlocks = await repo.findUserAchievements(userId);
     const unlockByKey = new Map(unlocks.map((u) => [u.key, u]));
+    if (candidates.every((a) => unlockByKey.get(a.key)?.earnedAt)) {
+        return [];
+    }
+    const stats = await collectStats(userId);
 
     const newlyEarned: PublicAchievement[] = [];
     const now = new Date();

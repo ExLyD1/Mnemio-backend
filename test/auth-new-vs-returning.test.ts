@@ -23,7 +23,12 @@ vi.mock('../src/repositories/users.repository.js', async () => {
     const actual = await vi.importActual<typeof usersRepo>(
         '../src/repositories/users.repository.js',
     );
-    return { ...actual, findUserById: vi.fn(), updateUser: vi.fn() };
+    return {
+        ...actual,
+        findUserById: vi.fn(),
+        updateUser: vi.fn(),
+        findByUsername: vi.fn(async () => null),
+    };
 });
 vi.mock('../src/repositories/welcome.repository.js', () => ({
     getWelcomeState: vi.fn(async () => ({ hasDeck: false, hasSession: false, hasReviewed: false })),

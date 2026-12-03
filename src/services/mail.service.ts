@@ -5,6 +5,7 @@ export type MailMessage = {
     subject: string;
     text: string;
     html?: string;
+    headers?: Record<string, string>;
 };
 
 // ---------- console (dev/default) ----------
@@ -48,6 +49,7 @@ const sendViaResend = async (msg: MailMessage): Promise<void> => {
                 subject: msg.subject,
                 text: msg.text,
                 ...(msg.html ? { html: msg.html } : {}),
+                ...(msg.headers ? { headers: msg.headers } : {}),
             }),
             signal: controller.signal,
         });

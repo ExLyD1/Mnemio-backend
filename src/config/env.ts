@@ -54,6 +54,16 @@ const envSchema = z
             .optional()
             .transform((value, ctx) => parseCsvOrigins(value, ctx)),
         APP_URL: z.string().url().default('http://localhost:3000'),
+        // Comma-separated emails that get Premium without a subscription.
+        COMP_PREMIUM_EMAILS: z
+            .string()
+            .optional()
+            .transform((v) =>
+                (v ?? '')
+                    .split(',')
+                    .map((e) => e.trim().toLowerCase())
+                    .filter(Boolean),
+            ),
 
         MAIL_FROM: z.string().default('Mnemio <noreply@mnemio.local>'),
         MAIL_PROVIDER: z.enum(['console', 'resend']).default('console'),

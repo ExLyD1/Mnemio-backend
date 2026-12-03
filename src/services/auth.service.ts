@@ -22,6 +22,8 @@ import {
 } from './otp.service.js';
 import { generateOpaqueToken, hashToken, refreshTokenExpiry } from './token.service.js';
 import { sendOtpEmail } from './mail.service.js';
+import { randomUsername } from '../shared/username-gen.js';
+import * as usersRepo from '../repositories/users.repository.js';
 
 const argonOpts: argon2.Options = {
     type: argon2.argon2id,
@@ -117,6 +119,56 @@ const issueOtp = async (userId: string, email: string): Promise<void> => {
     await sendOtpEmail(email, code);
 };
 
+// A free random handle for a new account (a clash is ~1 in 4 million; retry a few times).
+const uniqueUsername = async (): Promise<string | null> => {
+    for (let i = 0; i < 5; i += 1) {
+        const candidate = randomUsername();
+        if (!(await usersRepo.findByUsername(candidate))) {
+            return candidate;
+        }
+    }
+    return null;
+};
+
+// ---------- Email code (passwordless) ----------
+
+/**
+ * Sign up OR sign in with just an emailed code: works inside in-app browsers
+ * (Threads, Instagram) where Google sign-in is blocked. Unknown emails get a
+ * new passwordless account; the code then goes through POST /auth/verify-email.
+ * Same response for new and existing emails, so it doesn't reveal who has an account.
+ */
+export const requestEmailCode = async (
+    input: { email: string },
+    ctx: RequestContext,
+): Promise<{ userId: string; cooldownSeconds: number }> => {
+    const user =
+        (await authRepo.findUserByEmail(input.email)) ??
+        (await authRepo.createUser({
+            email: input.email,
+            passwordHash: null,
+            username: await uniqueUsername(),
+        }));
+    const latest = await authRepo.findLatestVerification(user.id);
+    if (latest) {
+        const ageSeconds = (Date.now() - latest.createdAt.getTime()) / 1000;
+        if (ageSeconds < OTP_RESEND_COOLDOWN_SECONDS) {
+            throw new RateLimitedError(
+                'AUTH_OTP_COOLDOWN',
+                `Please wait ${Math.ceil(OTP_RESEND_COOLDOWN_SECONDS - ageSeconds)}s before requesting a new code`,
+            );
+        }
+    }
+    await issueOtp(user.id, user.email);
+    await authRepo.writeAuditLog({
+        userId: user.id,
+        event: 'otp.request',
+        ip: ctx.ip ?? null,
+        userAgent: ctx.userAgent ?? null,
+    });
+    return { userId: user.id, cooldownSeconds: OTP_RESEND_COOLDOWN_SECONDS };
+};
+
 // ---------- Register ----------
 
 export const register = async (
@@ -131,7 +183,11 @@ export const register = async (
     }
 
     const passwordHash = await argon2.hash(input.password, argonOpts);
-    const user = await authRepo.createUser({ email: input.email, passwordHash });
+    const user = await authRepo.createUser({
+        email: input.email,
+        passwordHash,
+        username: await uniqueUsername(),
+    });
     await issueOtp(user.id, user.email);
     await authRepo.writeAuditLog({
         userId: user.id,
@@ -155,11 +211,9 @@ export const verifyEmail = async (
         throw new BadRequestError('AUTH_INVALID_CODE', 'Invalid verification code');
     }
 
-    if (user.emailVerifiedAt) {
-        // Idempotent: already verified — just issue tokens.
-        return buildAuthResult(fastify, user, ctx);
-    }
-
+    // Security: a valid code is required EVERY time, verified or not. This used to
+    // return tokens for an already-verified user without checking the code, and
+    // user ids are public (deck authors), so it was an account takeover.
     const verification = await authRepo.findActiveVerification(user.id);
     if (!verification) {
         await authRepo.writeAuditLog({
@@ -191,14 +245,18 @@ export const verifyEmail = async (
     }
 
     await authRepo.consumeVerification(verification.id);
-    const verifiedUser = await authRepo.markEmailVerified(user.id);
     await authRepo.writeAuditLog({
         userId: user.id,
         event: 'otp.verify.success',
         ip: ctx.ip ?? null,
     });
-    // First successful verification = the account is now real. The early-return
-    // above means re-verifying an already-verified account won't re-fire this.
+    if (user.emailVerifiedAt) {
+        // An existing account signing in with an emailed code.
+        analytics.track(user.id, 'login_completed', { method: 'email' });
+        return buildAuthResult(fastify, user, ctx);
+    }
+    // First successful verification = the account is now real (fires once).
+    const verifiedUser = await authRepo.markEmailVerified(user.id);
     emitAccountCreated(verifiedUser, 'email');
     return buildAuthResult(fastify, verifiedUser, ctx);
 };
@@ -482,6 +540,7 @@ export const signInWithProvider = async (
     const created = await authRepo.createOAuthUser({
         email: params.email,
         fullName: params.fullName ?? null,
+        username: await uniqueUsername(),
     });
     await authRepo.createOAuthIdentity({
         userId: created.id,

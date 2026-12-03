@@ -498,7 +498,9 @@ Create an unverified user; trigger OTP email. **No tokens issued.**
 ```
 
 #### `POST /auth/verify-email`  *(public)*
-Consume an OTP; on success, mark verified, set refresh cookie, return access token.
+Consume an OTP; on success, mark verified (first time only), set refresh cookie,
+return access token. **A valid, unexpired code is required on every call**, also
+for an already-verified account (that is how `/auth/email-code` signs people in).
 ```ts
 // Request
 { userId: string; code: string }      // 6-digit code
@@ -507,6 +509,18 @@ Consume an OTP; on success, mark verified, set refresh cookie, return access tok
 { accessToken: string; user: User; needsProfile: boolean; welcome: WelcomeState }
 
 // Errors: 400 AUTH_INVALID_CODE · 400 AUTH_OTP_EXHAUSTED
+```
+
+#### `POST /auth/email-code`  *(public)*
+Passwordless sign-up **or** sign-in (works in in-app browsers where Google is
+blocked). Unknown email → creates a passwordless, unverified account with a
+random username (`visual_learner4821`). Then emails a 6-digit code; finish with
+`POST /auth/verify-email { userId, code }`. Same response for new and existing
+emails. 60-second cooldown per user; 5/min/IP.
+```ts
+// Request: { email: string }
+// 200 Response: { userId: string; cooldownSeconds: number }
+// Errors: 400 VALIDATION_ERROR · 429 AUTH_OTP_COOLDOWN
 ```
 
 #### `POST /auth/resend-otp`  *(public)*
@@ -986,7 +1000,8 @@ client-side per-deck fan-out).
     deckTitle: string;
     coverColor: string | null;
     glyph: string | null;
-    due: number;                 // ≥ 1
+    due: number;                 // ≥ 0
+    nextDueAt: string | null;    // earliest scheduled review of the deck's studied cards
   }[];
 }
 // Errors: 404 DECK_NOT_FOUND · 403 CARD_FORBIDDEN (deckId only) · 400 VALIDATION_ERROR
@@ -1001,11 +1016,22 @@ VALIDATION_ERROR`. Without either: due cards across all accessible
 decks, no new cards. Order: due learning, then reviews with new cards mixed in
 evenly, then learning cards due within 20 minutes (learn-ahead).
 
-`byDeck` is always present (may be `[]`): per deck in the request's scope, the
-due cards the query would return **ignoring `limit`** (`nextReviewAt ≤ now`,
-plus intraday learning/relearning within the learn-ahead window). New cards are
-never counted; only decks with `due ≥ 1`. Order: `due DESC, deckTitle ASC,
-deckId ASC`. Powers the `/review` hub.
+`byDeck` is always present (may be `[]`): every deck in the request's scope the
+user has studied (has SRS progress in), with the due cards the query would
+return **ignoring `limit`** (`nextReviewAt ≤ now`, plus intraday
+learning/relearning within the learn-ahead window). New cards are never
+counted; `due` may be `0` (nothing due yet; see `nextDueAt`). Order:
+`due DESC, nextDueAt ASC, deckTitle ASC, deckId ASC`. Powers the `/review` hub.
+
+#### `DELETE /srs/decks/:deckId/progress`  *(auth)*
+```ts
+// 200 Response
+{ deleted: number }   // progress rows removed (0 when there were none)
+// Errors: 400 VALIDATION_ERROR (deckId not a uuid)
+```
+"Remove from Practice": deletes only the caller's `CardProgress` rows for the
+deck's cards, so its cards become new again and the deck leaves `byDeck`.
+Sessions, XP and daily activity are kept.
 
 #### `GET /srs/due`  *(auth)*
 ```ts
@@ -1355,10 +1381,13 @@ Paginated public-deck catalog. Same opaque cursor model as `GET /decks`.
                                  // targetLanguage ONLY — the language being learned
 &subject?=Subject                // one of the 12 fixed subjects; anything else → 400
 &sort?='popular' | 'recent'      // default 'recent'
+&featured?='true' | 'false'      // 'true' → curator-flagged starter decks only (onboarding)
 
 // 200 Response: PageWithTotal<DeckWithAuthor>
 //   = { items: DeckWithAuthor[]; nextCursor: string | null; total: number }
 ```
+Public decks with no cards are never listed (here or in `GET /public/discover/decks`).
+
 Sort keys:
 - `recent` → `updatedAt DESC, id DESC`
 - `popular` → `copyCount DESC, id DESC`
@@ -2686,3 +2715,13 @@ without breaking existing `/stats/*` shapes:
 - Folders, leagues (leaderboard).
 - WebSockets / push notifications.
 - Apple / Facebook / Microsoft OAuth (only Google ships at MVP).
+
+### Email
+
+#### `GET|POST /email/unsubscribe?u=<userId>&t=<token>`  *(no auth)*
+The unsubscribe link in reminder emails (the day-1 reminder). `t` is an HMAC
+of the user id, so the link works without signing in and cannot be forged.
+Sets the user's `emailReminders` to `false`. `POST` is the RFC 8058 one-click
+variant mail clients call from the `List-Unsubscribe-Post` header.
+Responds with a small HTML page: `200` unsubscribed, `400` invalid link.
+Rate limit: 20/min/IP.

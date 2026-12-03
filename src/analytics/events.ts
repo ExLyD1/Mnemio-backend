@@ -15,6 +15,11 @@ export type BillingPlan = 'monthly' | 'annual';
  */
 export type AnalyticsEvent =
     | { name: 'account_created'; props: { method: 'email' | 'google' } }
+    // H2: the day-1 reminder email went out (variant: cards due vs. nothing studied).
+    | {
+          name: 'reminder_email_sent';
+          props: { campaign: 'd1_reminder'; variant: 'due' | 'new'; due_count: number };
+      }
     // A returning user signed in (never fires for a brand-new account).
     | { name: 'login_completed'; props: { method: 'email' | 'google' } }
     | {

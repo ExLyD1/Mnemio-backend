@@ -49,6 +49,7 @@ export type PublicDeckDue = {
     coverColor: string | null;
     glyph: string | null;
     due: number;
+    nextDueAt: string | null;
 };
 export const toPublicDeckDue = (r: DeckDueRow): PublicDeckDue => ({
     deckId: r.deckId,
@@ -56,4 +57,5 @@ export const toPublicDeckDue = (r: DeckDueRow): PublicDeckDue => ({
     coverColor: r.coverColor,
     glyph: r.glyph,
     due: Number(r.due),
+    nextDueAt: r.nextReviewAt ? r.nextReviewAt.toISOString() : null,
 });
