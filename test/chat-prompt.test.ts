@@ -90,10 +90,14 @@ describe('chat.prompt / deck context', () => {
         targetLanguage: 'en',
     };
 
-    it('pins add_cards to the open deck and forbids targeting another one', () => {
-        const prompt = buildChatSystemPrompt(deck, 'en');
+    it('defaults add_cards to the open deck but lets the user name another of theirs', () => {
+        const prompt = buildChatSystemPrompt(deck, 'en', false, undefined, undefined, [
+            'QA-Fruits',
+            'QA-Animals',
+        ]);
         expect(prompt).toContain('pass deckTitle exactly as "QA-Fruits"');
-        expect(prompt).toContain('ONLY append to "QA-Fruits"');
+        expect(prompt).toContain('«QA-Animals»');
+        expect(prompt).toContain('call add_cards once per deck');
     });
 });
 

@@ -176,7 +176,7 @@ describe('Anthropic chat rounds', () => {
         expect(calls).toHaveLength(0);
     });
 
-    it('round 2 keeps the tools (calls forbidden) and replays round 1 blocks unchanged', async () => {
+    it('round 2 keeps the same tools and replays round 1 blocks unchanged', async () => {
         const round1Blocks = [
             { type: 'thinking', thinking: '', signature: 'sig-1' },
             { type: 'tool_use', id: 'call-1', name: 'create_deck', input: {} },
@@ -199,12 +199,40 @@ describe('Anthropic chat rounds', () => {
         const [round1, round2] = sdk.stream.mock.calls.map((c) => c[0] as Record<string, unknown>);
         expect(round1?.tool_choice).toEqual({ type: 'auto', disable_parallel_tool_use: true });
         expect(round2?.tools).toEqual(round1?.tools);
-        expect(round2?.tool_choice).toEqual({ type: 'none' });
+        expect(round2?.tool_choice).toEqual({ type: 'auto', disable_parallel_tool_use: true });
         expect(round2?.system).toBe(round1?.system);
         const messages = round2?.messages as { role: string; content: unknown }[];
         expect(messages[1]).toEqual({ role: 'assistant', content: round1Blocks });
         expect(messages.at(-1)?.role).toBe('user');
         expect(calls.map((c) => c.op)).toEqual(['chat_round1', 'chat_round2']);
+    });
+
+    it('runs one tool per round, up to 3, then forces a text reply with every write attached', async () => {
+        const toolTurn = (id: string) => ({
+            content: [{ type: 'tool_use', id, name: 'add_cards', input: {} }],
+            stop_reason: 'tool_use',
+            usage: { input_tokens: 10, output_tokens: 2 },
+        });
+        sdk.finalMessage
+            .mockResolvedValueOnce(toolTurn('c1'))
+            .mockResolvedValueOnce(toolTurn('c2'))
+            .mockResolvedValueOnce(toolTurn('c3'))
+            .mockResolvedValueOnce(reply('Added to all three decks.'));
+        const run = vi
+            .fn()
+            .mockResolvedValueOnce({ ok: true, data: { deckId: 'A' }, resultJson: '{}' })
+            .mockResolvedValueOnce({ ok: false, data: { reason: 'X' }, resultJson: '{}' })
+            .mockResolvedValueOnce({ ok: true, data: { deckId: 'C' }, resultJson: '{}' });
+        const result = await anthropicProvider.chat({
+            messages: [{ role: 'user', content: 'Add words to A, B and C' }],
+            systemPrompt: 'Test instructions',
+            maxOutputTokens: 4096,
+            tools: { defs: [], run },
+        });
+        expect(run).toHaveBeenCalledTimes(3);
+        const last = sdk.stream.mock.calls.at(-1)?.[0] as Record<string, unknown>;
+        expect(last.tool_choice).toEqual({ type: 'none' });
+        expect(result.attachments).toEqual([{ deckId: 'A' }, { deckId: 'C' }]);
     });
 
     it('completes with the saved attachment when the confirmation round fails', async () => {

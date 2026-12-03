@@ -930,128 +930,112 @@ const chat = async (
         content: chatTurnContent(m),
     }));
 
-    const round1 = await runChatRound({
-        op: 'chat_round1',
-        messages: initialMessages,
-        system: input.systemPrompt,
-        maxOutputTokens: input.maxOutputTokens,
-        ...(input.tools ? { tools: input.tools } : {}),
-        ...(opts?.onEvent ? { onEvent: opts.onEvent } : {}),
-        ...(opts?.signal ? { signal: opts.signal } : {}),
-    });
+    // Tool loop: the model may call one tool per round, up to MAX_TOOL_CALLS
+    // in total (e.g. "add these to deck A and those to deck B"), then a final
+    // round with tools forbidden writes the reply. Calls stay sequential, never
+    // parallel: every tool_use id must be answered before the next request.
+    const MAX_TOOL_CALLS = 3;
+    let messages = initialMessages;
+    let tokensInput = 0;
+    let tokensOutput = 0;
+    let lastTool: { name: string; outcome: ChatToolOutcome } | null = null;
+    const saved: unknown[] = [];
+    let content = '';
+    for (let calls = 0; ; calls++) {
+        const final = calls >= MAX_TOOL_CALLS;
+        let round: Awaited<ReturnType<typeof runChatRound>>;
+        try {
+            round = await runChatRound({
+                op: calls === 0 ? 'chat_round1' : 'chat_round2',
+                messages,
+                system: input.systemPrompt,
+                maxOutputTokens: input.maxOutputTokens,
+                // Later rounds keep the same tools (dropping them would edit the
+                // request under earlier thinking blocks, which newer models
+                // reject); the last one only forbids calling them.
+                ...(input.tools ? { tools: input.tools } : {}),
+                ...(final ? { toolChoice: 'none' as const } : {}),
+                ...(opts?.onEvent ? { onEvent: opts.onEvent } : {}),
+                ...(opts?.signal ? { signal: opts.signal } : {}),
+            });
+        } catch (err) {
+            // A write already happened and can't be undone; the closing text is
+            // only a description of it. Retrying would resend the turn and write
+            // again (BUG-0824-08), so finish with a canned confirmation instead.
+            if (saved.length === 0 || !lastTool) {
+                throw err;
+            }
+            content = fallbackToolConfirmation(lastTool.name, lastTool.outcome.data);
+            opts?.onEvent?.({ type: 'token', delta: content } satisfies ChatStreamEvent);
+            break;
+        }
+        tokensInput += round.tokensInput;
+        tokensOutput += round.tokensOutput;
 
-    // No tool call → behaves exactly like the pre-tool chat: stream text,
-    // emit done, return content.
-    if (!round1.toolUse || !input.tools) {
-        const meta = {
-            tokensInput: round1.tokensInput,
-            tokensOutput: round1.tokensOutput,
-        };
-        opts?.onEvent?.({ type: 'done', meta } satisfies ChatStreamEvent);
-        return {
-            content: round1.content,
-            tokensInput: round1.tokensInput,
-            tokensOutput: round1.tokensOutput,
-        };
-    }
+        if (!round.toolUse || !input.tools || final) {
+            // Text before a tool call is a neutral preamble; the authoritative
+            // answer is this last round, written with every tool result in view.
+            content = round.content;
+            break;
+        }
 
-    // Tool call path: dispatch, wrap the result as a tool_result block, then
-    // run round 2 (no tools — we don't support chains in MVP).
-    const call: ChatToolCall = {
-        name: round1.toolUse.name,
-        input: round1.toolUse.input,
-    };
-    opts?.onEvent?.({ type: 'tool_use', call } satisfies ChatStreamEvent);
-
-    let outcome: ChatToolOutcome;
-    try {
-        outcome = await input.tools.run(call);
-    } catch (err) {
-        // Defensive: tool handler isn't supposed to throw, but if it does
-        // make sure the model still gets a tool_result so the conversation
-        // doesn't dangle.
-        outcome = {
-            ok: false,
-            data: { reason: 'INTERNAL' },
-            resultJson: JSON.stringify({
+        const call: ChatToolCall = { name: round.toolUse.name, input: round.toolUse.input };
+        opts?.onEvent?.({ type: 'tool_use', call } satisfies ChatStreamEvent);
+        let outcome: ChatToolOutcome;
+        try {
+            outcome = await input.tools.run(call);
+        } catch (err) {
+            // Defensive: handlers shouldn't throw, but the model must still get
+            // a tool_result so the conversation doesn't dangle.
+            outcome = {
                 ok: false,
-                reason: 'INTERNAL',
-                message: (err as Error).message,
-            }),
-        };
+                data: { reason: 'INTERNAL' },
+                resultJson: JSON.stringify({
+                    ok: false,
+                    reason: 'INTERNAL',
+                    message: (err as Error).message,
+                }),
+            };
+        }
+        opts?.onEvent?.({
+            type: 'tool_result',
+            name: call.name,
+            ok: outcome.ok,
+            data: outcome.data,
+        } satisfies ChatStreamEvent);
+        if (outcome.ok) {
+            saved.push(outcome.data);
+            lastTool = { name: call.name, outcome };
+        }
+        messages = [
+            ...messages,
+            {
+                role: 'assistant',
+                content: round.rawAssistantBlocks as Anthropic.ContentBlockParam[],
+            },
+            {
+                role: 'user',
+                content: [
+                    {
+                        type: 'tool_result',
+                        tool_use_id: round.toolUse.id,
+                        content: outcome.resultJson,
+                        ...(outcome.ok ? {} : { is_error: true }),
+                    },
+                ],
+            },
+        ];
     }
 
     opts?.onEvent?.({
-        type: 'tool_result',
-        name: call.name,
-        ok: outcome.ok,
-        data: outcome.data,
+        type: 'done',
+        meta: { tokensInput, tokensOutput },
     } satisfies ChatStreamEvent);
-
-    const round2Messages: Anthropic.MessageParam[] = [
-        ...initialMessages,
-        { role: 'assistant', content: round1.rawAssistantBlocks as Anthropic.ContentBlockParam[] },
-        {
-            role: 'user',
-            content: [
-                {
-                    type: 'tool_result',
-                    tool_use_id: round1.toolUse.id,
-                    content: outcome.resultJson,
-                    ...(outcome.ok ? {} : { is_error: true }),
-                },
-            ],
-        },
-    ];
-
-    // If the tool already ran successfully, its write is done and cannot be
-    // un-done — but round 2 (the closing "here's your deck!" text) is just a
-    // description of that write, generated with no further side effects. If
-    // it fails (provider timeout/network blip), don't throw and force the
-    // caller to retry: retrying resends the same user turn, the model calls
-    // create_deck again, and a second (or third) deck gets created for what
-    // the user experiences as one request (BUG-0824-08). Fall back to a
-    // canned confirmation built from the tool's own result instead, so the
-    // turn still completes successfully and nothing needs re-running.
-    let round2: { content: string; tokensInput: number; tokensOutput: number };
-    try {
-        round2 = await runChatRound({
-            op: 'chat_round2',
-            messages: round2Messages,
-            system: input.systemPrompt,
-            maxOutputTokens: input.maxOutputTokens,
-            // Same tools as round 1 but none may be called: round 2 is
-            // strictly the final text reply. Dropping them instead would edit
-            // the request under round 1's thinking blocks, which newer models
-            // reject (or silently drop) as a history edit.
-            tools: input.tools,
-            toolChoice: 'none',
-            ...(opts?.onEvent ? { onEvent: opts.onEvent } : {}),
-            ...(opts?.signal ? { signal: opts.signal } : {}),
-        });
-    } catch (err) {
-        if (!outcome.ok) {
-            throw err;
-        } // nothing was written — safe to propagate and retry
-        const fallback = fallbackToolConfirmation(call.name, outcome.data);
-        opts?.onEvent?.({ type: 'token', delta: fallback } satisfies ChatStreamEvent);
-        round2 = { content: fallback, tokensInput: 0, tokensOutput: 0 };
-    }
-
-    const tokensInput = round1.tokensInput + round2.tokensInput;
-    const tokensOutput = round1.tokensOutput + round2.tokensOutput;
-    const meta = { tokensInput, tokensOutput };
-    opts?.onEvent?.({ type: 'done', meta } satisfies ChatStreamEvent);
-
     return {
-        // Round-2 ONLY. Round-1 is the pre-tool turn; any text there is a neutral
-        // preamble, never a result. The authoritative answer is generated in
-        // round 2 with the tool_result in context, so it reflects the real
-        // outcome (success or failure) — never a confirmation without a write.
-        content: round2.content,
+        content,
         tokensInput,
         tokensOutput,
-        ...(outcome.ok ? { attachments: [outcome.data] } : {}),
+        ...(saved.length > 0 ? { attachments: saved } : {}),
     };
 };
 

@@ -24,6 +24,7 @@ model Card {
   cardProgresses CardProgress[]
 
   @@index([deckId, position])
+  @@index([userId])
   @@map("cards")
 }
 

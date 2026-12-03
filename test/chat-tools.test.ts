@@ -492,46 +492,60 @@ describe('chat.tools / runAddCards — append to an existing deck', () => {
     });
 });
 
-// QA found cards landing in the deck that happened to be open while the reply
-// said "Done!" without naming it. The tool now refuses instead, before it
-// spends any AI budget or writes anything.
-describe('chat.tools / runAddCards — wrong-deck guard', () => {
-    const openDeck = () =>
+// The target deck is resolved from the title the model passed, among the
+// user's OWN decks only; an unknown title writes nothing and spends nothing.
+describe('chat.tools / runAddCards — target deck', () => {
+    it('refuses a title that matches none of their decks, listing the ones they have', async () => {
         mDecksRepo.findDeckById.mockResolvedValue(
             fakeDeckRow({ id: 'deck-99', title: 'QA-Fruits' }),
         );
-
-    it('refuses when the model names a deck other than the open one', async () => {
-        openDeck();
-        const r = await runAddCards('u1', 'deck-99', {
-            words: ['zebra'],
-            deckTitle: 'QA-Animals',
-        });
+        mDecksRepo.listDeckTitles.mockResolvedValue([
+            { id: 'deck-99', title: 'QA-Fruits' },
+        ] as never);
+        const r = await runAddCards('u1', 'deck-99', { words: ['zebra'], deckTitle: 'QA-Animals' });
         expect(r).toMatchObject({
             ok: false,
-            reason: 'DECK_MISMATCH',
-            details: { openDeck: 'QA-Fruits', requestedDeck: 'QA-Animals' },
+            reason: 'DECK_NOT_FOUND',
+            details: { requestedDeck: 'QA-Animals', yourDecks: ['QA-Fruits'] },
         });
         expect(mAi.fillCards).not.toHaveBeenCalled();
         expect(mCards.bulkCreate).not.toHaveBeenCalled();
     });
 
-    it("refuses when the user's own message names another deck they own", async () => {
-        openDeck();
+    it('writes to another owned deck named by title, even with a different deck open', async () => {
         mDecksRepo.listDeckTitles.mockResolvedValue([
             { id: 'deck-99', title: 'QA-Fruits' },
             { id: 'deck-7', title: 'QA-Animals' },
         ] as never);
-        // The model omitted deckTitle (or echoed the open deck) — the message
-        // itself is the second, independent check.
-        const r = await runAddCards(
-            'u1',
-            'deck-99',
-            { words: ['zebra'], deckTitle: 'QA-Fruits' },
-            { userMessage: "Add 'zebra' and 'koala' to my QA-Animals deck" },
+        mDecksRepo.findDeckById.mockImplementation(async (id) =>
+            fakeDeckRow({ id, title: id === 'deck-7' ? 'QA-Animals' : 'QA-Fruits' }),
         );
-        expect(r).toMatchObject({ ok: false, reason: 'DECK_MISMATCH' });
-        expect(mCards.bulkCreate).not.toHaveBeenCalled();
+        mAi.fillCards.mockResolvedValue({
+            cards: [{ word: 'zebra', definition: 'animal' }],
+            meta: { requested: 1, enriched: 1, durationMs: 0, tokensInput: 0, tokensOutput: 0 },
+        } as never);
+        const r = await runAddCards('u1', 'deck-99', { words: ['zebra'], deckTitle: 'qa animals' });
+        expect(r.ok).toBe(true);
+        expect(mCards.bulkCreate).toHaveBeenCalledWith('u1', 'deck-7', expect.any(Object));
+    });
+
+    it('works with no deck open when the title names one of their decks', async () => {
+        mDecksRepo.listDeckTitles.mockResolvedValue([
+            { id: 'deck-7', title: 'OSD B2 Schreiben' },
+        ] as never);
+        mDecksRepo.findDeckById.mockResolvedValue(
+            fakeDeckRow({ id: 'deck-7', title: 'OSD B2 Schreiben' }),
+        );
+        mAi.fillCards.mockResolvedValue({
+            cards: [{ word: 'Allerdings', definition: 'however' }],
+            meta: { requested: 1, enriched: 1, durationMs: 0, tokensInput: 0, tokensOutput: 0 },
+        } as never);
+        const r = await runAddCards('u1', undefined, {
+            words: ['Allerdings'],
+            deckTitle: 'OSD B2 Schreiben',
+        });
+        expect(r.ok).toBe(true);
+        expect(mCards.bulkCreate).toHaveBeenCalledWith('u1', 'deck-7', expect.any(Object));
     });
 
     it('allows the open deck through punctuation and case differences', async () => {
