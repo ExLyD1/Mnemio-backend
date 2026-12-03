@@ -67,9 +67,13 @@ export const writeDeck = async (params: {
             sourceLanguage: deck.sourceLanguage,
             targetLanguage: deck.targetLanguage,
         };
+        // One reply can write to several decks (one tool call each): append.
+        const previous = Array.isArray(message.attachments) ? message.attachments : [];
         await tx.chatMessage.update({
             where: { id: message.id },
-            data: { attachments: [attachment] as unknown as Prisma.InputJsonValue },
+            data: {
+                attachments: [...previous, attachment] as unknown as Prisma.InputJsonValue,
+            },
         });
         return attachment;
     });

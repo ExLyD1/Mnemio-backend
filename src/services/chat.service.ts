@@ -61,6 +61,21 @@ export const __setProviderForTesting = (p: AiProvider | null): void => {
 // a browser disconnect is not reliably forwarded by every reverse proxy.
 const activeReplies = new Map<string, AbortController>();
 
+// Deck titles sent to the model so add_cards can name any of them.
+const DECK_LIST_FOR_MODEL = 50;
+
+// A completion claim about cards or decks ("added 3 cards", "додав", "створила
+// колоду"). Negated phrasing ("haven't added", "не додав") is not a claim.
+// \b is ASCII-only in JS, so word edges are spelled out with \p{L}.
+const WRITE_CLAIM =
+    /(?<![\p{L}'])(?<!(?:not|не|ні)\s)(?<!n't\s)(added|created|додав|додала|додано|додали|створив|створила|створено|створили)(?!\p{L})/iu;
+export const claimsWrite = (text: string): boolean => WRITE_CLAIM.test(text);
+
+export const noWriteReply = (locale: string | null | undefined): string =>
+    normalizeLang(locale) === 'uk'
+        ? 'Вибач, я нічого не зберегла — жодної картки не додано. Скажи, в яку колоду додати ці слова, і я спробую ще раз.'
+        : "Sorry, nothing was saved — no cards were added. Tell me which deck to add them to and I'll try again.";
+
 export const cancelReply = async (userId: string, conversationId: string): Promise<void> => {
     if (!(await chatRepo.findConversation(conversationId, userId))) {
         throw new ChatNotFoundError();
@@ -253,8 +268,8 @@ const withDeckNote = (turn: {
 // Builds the tools config the provider receives. Lives here (not in
 // chat.tools.ts) because it closes over the per-request userId + the in-context
 // deck — each tool run is scoped to who sent the message. add_cards is exposed
-// ONLY when a deck is open, and the deckId comes from that context (never the
-// model), so the model can't append to an arbitrary deck.
+// when the user owns at least one deck; it can only reach their own decks
+// (resolved by title in chat.tools), defaulting to the open one.
 const toolsForUser = (
     userId: string,
     userLangs: UserLanguages,
@@ -266,8 +281,9 @@ const toolsForUser = (
     userMessage: string,
     signal: AbortSignal,
     assistantMessageId: string,
+    hasDecks: boolean,
 ): ChatToolsConfig => ({
-    defs: deckCtx ? [CREATE_DECK_TOOL_DEF, ADD_CARDS_TOOL_DEF] : [CREATE_DECK_TOOL_DEF],
+    defs: hasDecks ? [CREATE_DECK_TOOL_DEF, ADD_CARDS_TOOL_DEF] : [CREATE_DECK_TOOL_DEF],
     run: async (call): Promise<ChatToolOutcome> => {
         signal.throwIfAborted();
         if (call.name === 'create_deck') {
@@ -279,9 +295,9 @@ const toolsForUser = (
                 }),
             );
         }
-        if (call.name === 'add_cards' && deckCtx) {
+        if (call.name === 'add_cards' && hasDecks) {
             return toOutcome(
-                await runAddCards(userId, deckCtx.deckId, call.input as AddCardsToolInput, {
+                await runAddCards(userId, deckCtx?.deckId, call.input as AddCardsToolInput, {
                     userMessage,
                     signal,
                     assistantMessageId,
@@ -367,6 +383,10 @@ export const sendMessage = async (
         }
 
         const userLangs = await loadUserLanguages(userId);
+        // Their own deck titles, so add_cards can name any of them exactly.
+        const deckTitles = (await decksRepo.listDeckTitles(userId, DECK_LIST_FOR_MODEL)).map(
+            (d) => d.title,
+        );
 
         // Real remaining allowance, so the reply can state it instead of inventing
         // one (and so an exhausted budget costs a sentence, not a doomed tool call).
@@ -446,6 +466,7 @@ export const sendMessage = async (
                         !!opts.image,
                         userLangs,
                         budgetCtx,
+                        deckTitles,
                     ),
                     maxOutputTokens: env.AI_CHAT_MAX_OUTPUT_TOKENS,
                     tools: toolsForUser(
@@ -456,6 +477,7 @@ export const sendMessage = async (
                         content,
                         signal,
                         assistantPlaceholder.id,
+                        deckTitles.length > 0,
                     ),
                 },
                 {
@@ -477,7 +499,10 @@ export const sendMessage = async (
                             // carry the attachment so the FE hides Retry and the
                             // user can't create the same deck twice.
                             if (event.ok) {
-                                attachments = [event.data as ChatAttachment];
+                                attachments = [
+                                    ...(attachments ?? []),
+                                    event.data as ChatAttachment,
+                                ];
                             }
                             onFrame({
                                 type: 'tool_result',
@@ -504,6 +529,13 @@ export const sendMessage = async (
             // returned ChatAttachment objects.
             if (result.attachments && result.attachments.length > 0) {
                 attachments = result.attachments as ChatAttachment[];
+            }
+            // The prompt forbids claiming a write that didn't happen, but the
+            // model still did ("додав 7 карток" with nothing saved). Never store
+            // or show such a claim: it also poisons later turns, which replay
+            // this text as history.
+            if (!attachments && claimsWrite(buffer)) {
+                buffer = noWriteReply(opts.locale);
             }
         } catch (err) {
             // Save whatever we got so the FE can render the partial reply, and

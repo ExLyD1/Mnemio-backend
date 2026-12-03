@@ -160,14 +160,12 @@ export const CREATE_DECK_TOOL_DEF = {
 export const ADD_CARDS_TOOL_DEF = {
     name: 'add_cards',
     description:
-        'Add new cards to the deck the user is CURRENTLY VIEWING (do not create ' +
-        'a new deck). Use when the user asks to add a word or words, or to add ' +
-        'more cards on a theme, to "this deck"/"my deck". Pass `words` when the ' +
-        'user listed them; pass `topic` to generate more cards on a theme. The ' +
-        'target deck and its languages are supplied by the app — you only choose ' +
-        'the content. Only available when a deck is open. If the user names a ' +
-        'DIFFERENT deck than the open one, this tool cannot reach it: say so ' +
-        'instead of calling it.',
+        "Add new cards to one of the user's EXISTING decks (do not create a new " +
+        'deck). Use when the user asks to add a word or words, or more cards on a ' +
+        'theme, to a deck they already have. Pass `words` when the user listed ' +
+        'them; pass `topic` to generate more cards on a theme. The cards always ' +
+        "use the target deck's languages. To add to several decks, call it once " +
+        'per deck.',
     input_schema: {
         type: 'object' as const,
         properties: {
@@ -177,10 +175,9 @@ export const ADD_CARDS_TOOL_DEF = {
             deckTitle: {
                 type: 'string' as const,
                 description:
-                    "The deck the user means. Copy the open deck's exact title " +
-                    'when they said "this deck"/"my deck"; copy the name they ' +
-                    'typed when they named one. The app refuses the call if it ' +
-                    "isn't the open deck, so never guess.",
+                    "The target deck's exact title, copied from the user's deck " +
+                    'list (or the open deck when they say "this deck"). The app ' +
+                    'refuses a title that matches none of their decks, so never guess.',
             },
         },
         required: ['deckTitle'] as string[],
@@ -625,56 +622,46 @@ const compareKey = (s: string): string =>
         .replace(/[^\p{L}\p{N}]+/gu, ' ')
         .trim();
 
-/**
- * Guard for the wrong-deck bug: add_cards can only ever write to the deck the
- * user has open, but nothing used to check that this is the deck they MEANT.
- * Asked to "add zebra to my QA-Animals deck" while viewing QA-Fruits, the model
- * called the tool anyway and the cards silently landed in QA-Fruits.
- *
- * Two independent checks, because the model's own answer can't be trusted here:
- *   1. the `deckTitle` it passed must match the open deck;
- *   2. the user's own message must not name a different deck of theirs.
- */
-const targetMismatch = async (params: {
-    userId: string;
-    openDeckId: string;
-    openDeckTitle: string;
-    claimedTitle?: string | undefined;
-    userMessage?: string | undefined;
-}): Promise<string | null> => {
-    const openKey = compareKey(params.openDeckTitle);
-
-    const claimed = params.claimedTitle?.trim();
-    if (claimed && compareKey(claimed) !== openKey) {
-        return claimed;
-    }
-
-    const messageKey = params.userMessage ? compareKey(params.userMessage) : '';
-    if (!messageKey || messageKey.includes(openKey)) {
-        return null;
-    }
-    const titles = await decksRepo.listDeckTitles(params.userId);
-    for (const d of titles) {
-        if (d.id === params.openDeckId) {
-            continue;
-        }
-        const key = compareKey(d.title);
-        // Short names ("A", "de") match far too much ordinary prose.
-        if (key.length >= 3 && messageKey.includes(key)) {
-            return d.title;
+// Which of the user's own decks add_cards writes to. The title the model
+// passed must name exactly one deck they own (loose match); with no title it's
+// the deck they have open. The model's word is never trusted beyond that: an
+// unknown or ambiguous title writes nothing and returns their deck titles so
+// the reply can ask which one they meant.
+const resolveTargetDeck = async (
+    userId: string,
+    openDeckId: string | undefined,
+    claimedTitle: string | undefined,
+) => {
+    const key = claimedTitle ? compareKey(claimedTitle) : '';
+    if (openDeckId) {
+        const open = await decksRepo.findDeckById(openDeckId, userId);
+        if (open && (!key || compareKey(open.title) === key)) {
+            return { deck: open };
         }
     }
-    return null;
+    const titles = await decksRepo.listDeckTitles(userId);
+    const matches = key ? titles.filter((d) => compareKey(d.title) === key) : [];
+    const [only] = matches;
+    const deck =
+        matches.length === 1 && only ? await decksRepo.findDeckById(only.id, userId) : null;
+    return deck
+        ? { deck }
+        : {
+              deck: null,
+              details: {
+                  requestedDeck: claimedTitle ?? null,
+                  yourDecks: titles.slice(0, 50).map((d) => d.title),
+              },
+          };
 };
 
-// Append cards to an existing, owned deck. `deckId` comes from the in-context
-// deck the user is viewing (supplied by chat.service), never from the model, so
-// it can't target an arbitrary deck. Mirrors runCreateDeck but reuses the deck's
-// own languages and persists via cardsService.bulkCreate (ownership check,
-// positions, cardCount recompute, achievements all handled there).
+// Append cards to one of the user's own decks (see resolveTargetDeck).
+// Mirrors runCreateDeck but reuses the deck's own languages and persists via
+// cardsService.bulkCreate (ownership check, positions, cardCount recompute,
+// achievements all handled there).
 export const runAddCards = async (
     userId: string,
-    deckId: string,
+    openDeckId: string | undefined,
     input: AddCardsToolInput,
     ctx: { userMessage?: string; signal?: AbortSignal; assistantMessageId?: string } = {},
 ): Promise<ToolResult> => {
@@ -685,27 +672,18 @@ export const runAddCards = async (
     }
 
     try {
-        // Ownership + source of truth for languages. findDeckById is authorId-scoped.
-        const deck = await decksRepo.findDeckById(deckId, userId);
-        if (!deck) {
-            return { ok: false, reason: 'DECK_NOT_FOUND' };
-        }
-
-        // Refuse BEFORE any write or any AI spend.
-        const wrongTarget = await targetMismatch({
-            userId,
-            openDeckId: deck.id,
-            openDeckTitle: deck.title,
-            claimedTitle: input.deckTitle,
-            userMessage: ctx.userMessage,
-        });
-        if (wrongTarget) {
+        // Ownership + source of truth for languages (authorId-scoped). Refused
+        // BEFORE any write or any AI spend.
+        const target = await resolveTargetDeck(userId, openDeckId, input.deckTitle);
+        if (!target.deck) {
             return {
                 ok: false,
-                reason: 'DECK_MISMATCH',
-                details: { openDeck: deck.title, requestedDeck: wrongTarget },
+                reason: 'DECK_NOT_FOUND',
+                details: target.details,
             };
         }
+        const deck = target.deck;
+        const deckId = deck.id;
 
         const sourceLanguage = deck.sourceLanguage;
         const targetLanguage = deck.targetLanguage;
