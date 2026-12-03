@@ -1381,10 +1381,13 @@ Paginated public-deck catalog. Same opaque cursor model as `GET /decks`.
                                  // targetLanguage ONLY — the language being learned
 &subject?=Subject                // one of the 12 fixed subjects; anything else → 400
 &sort?='popular' | 'recent'      // default 'recent'
+&featured?='true' | 'false'      // 'true' → curator-flagged starter decks only (onboarding)
 
 // 200 Response: PageWithTotal<DeckWithAuthor>
 //   = { items: DeckWithAuthor[]; nextCursor: string | null; total: number }
 ```
+Public decks with no cards are never listed (here or in `GET /public/discover/decks`).
+
 Sort keys:
 - `recent` → `updatedAt DESC, id DESC`
 - `popular` → `copyCount DESC, id DESC`
