@@ -15,6 +15,16 @@ import type { AnalyticsEventName, PropsFor, UserProps } from '../analytics/event
 
 let client: ReturnType<typeof Mixpanel.init> | null = null;
 
+// Same labels as the frontend's super property, so dev.mnemio.xyz traffic can be
+// filtered out: Railway runs both deploys with NODE_ENV=production.
+export const environmentLabel = (nodeEnv: string, appUrl: string): string => {
+    if (nodeEnv !== 'production') {
+        return 'development';
+    }
+    return new URL(appUrl).hostname.startsWith('dev.') ? 'staging' : 'production';
+};
+const environment = environmentLabel(env.NODE_ENV, env.APP_URL);
+
 export const initAnalytics = (): void => {
     if (client) {
         return;
@@ -44,7 +54,7 @@ export const track = <N extends AnalyticsEventName>(
         return;
     }
     try {
-        client.track(name, { distinct_id: userId, ...props });
+        client.track(name, { distinct_id: userId, environment, ...props });
     } catch {
         // Fire-and-forget: analytics must never break the caller.
     }

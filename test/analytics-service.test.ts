@@ -55,6 +55,7 @@ describe('analytics.service', () => {
         });
         expect(trackMock).toHaveBeenCalledWith('ai_cap_reached', {
             distinct_id: 'user-1',
+            environment: expect.any(String),
             ai_feature: 'enrich_words',
             cap_per_day: 5,
         });
@@ -77,5 +78,12 @@ describe('analytics.service', () => {
         expect(() =>
             analytics.track('user-1', 'trial_started', { billing_plan: 'monthly' }),
         ).not.toThrow();
+    });
+
+    it('labels dev.mnemio.xyz as staging even though it runs NODE_ENV=production', async () => {
+        const { environmentLabel } = await import('../src/services/analytics.service.js');
+        expect(environmentLabel('production', 'https://dev.mnemio.xyz')).toBe('staging');
+        expect(environmentLabel('production', 'https://mnemio.xyz')).toBe('production');
+        expect(environmentLabel('development', 'https://mnemio.xyz')).toBe('development');
     });
 });
