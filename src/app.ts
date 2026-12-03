@@ -8,6 +8,7 @@ import { env } from './config/env.js';
 import { prisma } from './db/prisma.js';
 import { registerCleanupJob } from './jobs/cleanup.job.js';
 import { registerTrialEndingJob } from './jobs/trial-ending.job.js';
+import { registerDay1ReminderJob } from './jobs/day1-reminder.job.js';
 import { registerErrorHandler } from './plugins/error-handler.js';
 import { initSentry } from './plugins/sentry.js';
 import { initAnalytics } from './services/analytics.service.js';
@@ -29,6 +30,7 @@ import aiRoutes from './routes/ai.routes.js';
 import importsRoutes from './routes/imports.routes.js';
 import chatRoutes from './routes/chat.routes.js';
 import mediaRoutes from './routes/media.routes.js';
+import emailRoutes from './routes/email.routes.js';
 import billingRoutes from './routes/billing.routes.js';
 
 export const API_PREFIX = '/api/v1';
@@ -151,12 +153,19 @@ export const buildApp = async (): Promise<FastifyInstance> => {
             await api.register(chatRoutes);
             await api.register(mediaRoutes);
             await api.register(billingRoutes);
+            await api.register(emailRoutes);
         },
         { prefix: API_PREFIX },
     );
 
     const stopCleanup = registerCleanupJob(fastify.log);
     const stopTrialEnding = registerTrialEndingJob(fastify.log);
+    const stopDay1Reminder = registerDay1ReminderJob(fastify.log);
+    if (stopDay1Reminder) {
+        fastify.addHook('onClose', async () => {
+            stopDay1Reminder();
+        });
+    }
     if (stopTrialEnding) {
         fastify.addHook('onClose', async () => {
             stopTrialEnding();

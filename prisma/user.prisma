@@ -13,6 +13,10 @@ model User {
   // Set once the user finished or skipped first-run (profile setup + "how it
   // works"). null = genuinely new. Missing profile fields no longer imply "new".
   onboardedAt     DateTime?
+  // Day-1 reminder email: when it went out (sent once), and the opt-out flag
+  // set by its one-click unsubscribe link.
+  d1ReminderSentAt DateTime?
+  emailReminders  Boolean   @default(true)
   createdAt       DateTime  @default(now())
   updatedAt       DateTime  @updatedAt
 
