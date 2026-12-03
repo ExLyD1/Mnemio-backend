@@ -5,7 +5,7 @@
  *   npx tsx scripts/seed-starter-decks.ts            # dry run: prints, WRITES NOTHING
  *   npx tsx scripts/seed-starter-decks.ts --apply    # write
  *
- * Safe to re-run: a deck whose title the mnemio account already has is skipped.
+ * Safe to re-run: a deck the mnemio account already has (same title + language) is skipped.
  * The mnemio account's email is not routable (.local), so nobody can sign in as it.
  * Prints the database host first: check it before --apply.
  */
@@ -52,15 +52,15 @@ const main = async (): Promise<void> => {
             ? (
                   await prisma.deck.findMany({
                       where: { authorId: owner.id },
-                      select: { title: true },
+                      select: { title: true, sourceLanguage: true },
                   })
-              ).map((d) => d.title)
+              ).map((d) => `${d.title}|${d.sourceLanguage}`)
             : [],
     );
 
     let created = 0;
     for (const [i, deck] of decks.entries()) {
-        if (have.has(deck.title)) {
+        if (have.has(`${deck.title}|${deck.sourceLanguage}`)) {
             console.log(`skip   ${deck.subject}:${deck.locale}  ${deck.title} (exists)`);
             continue;
         }
