@@ -498,7 +498,9 @@ Create an unverified user; trigger OTP email. **No tokens issued.**
 ```
 
 #### `POST /auth/verify-email`  *(public)*
-Consume an OTP; on success, mark verified, set refresh cookie, return access token.
+Consume an OTP; on success, mark verified (first time only), set refresh cookie,
+return access token. **A valid, unexpired code is required on every call**, also
+for an already-verified account (that is how `/auth/email-code` signs people in).
 ```ts
 // Request
 { userId: string; code: string }      // 6-digit code
@@ -507,6 +509,18 @@ Consume an OTP; on success, mark verified, set refresh cookie, return access tok
 { accessToken: string; user: User; needsProfile: boolean; welcome: WelcomeState }
 
 // Errors: 400 AUTH_INVALID_CODE · 400 AUTH_OTP_EXHAUSTED
+```
+
+#### `POST /auth/email-code`  *(public)*
+Passwordless sign-up **or** sign-in (works in in-app browsers where Google is
+blocked). Unknown email → creates a passwordless, unverified account with a
+random username (`visual_learner4821`). Then emails a 6-digit code; finish with
+`POST /auth/verify-email { userId, code }`. Same response for new and existing
+emails. 60-second cooldown per user; 5/min/IP.
+```ts
+// Request: { email: string }
+// 200 Response: { userId: string; cooldownSeconds: number }
+// Errors: 400 VALIDATION_ERROR · 429 AUTH_OTP_COOLDOWN
 ```
 
 #### `POST /auth/resend-otp`  *(public)*

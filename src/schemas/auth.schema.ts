@@ -24,6 +24,8 @@ export const verifyEmailSchema = z.object({
     code: otpCodeSchema,
 });
 
+export const emailCodeSchema = z.object({ email: emailSchema });
+
 export const resendOtpSchema = z.object({
     userId: z.string().uuid(),
 });
