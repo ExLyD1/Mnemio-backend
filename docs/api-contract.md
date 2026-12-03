@@ -2698,3 +2698,13 @@ without breaking existing `/stats/*` shapes:
 - Folders, leagues (leaderboard).
 - WebSockets / push notifications.
 - Apple / Facebook / Microsoft OAuth (only Google ships at MVP).
+
+### Email
+
+#### `GET|POST /email/unsubscribe?u=<userId>&t=<token>`  *(no auth)*
+The unsubscribe link in reminder emails (the day-1 reminder). `t` is an HMAC
+of the user id, so the link works without signing in and cannot be forged.
+Sets the user's `emailReminders` to `false`. `POST` is the RFC 8058 one-click
+variant mail clients call from the `List-Unsubscribe-Post` header.
+Responds with a small HTML page: `200` unsubscribed, `400` invalid link.
+Rate limit: 20/min/IP.
