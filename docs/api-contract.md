@@ -986,7 +986,8 @@ client-side per-deck fan-out).
     deckTitle: string;
     coverColor: string | null;
     glyph: string | null;
-    due: number;                 // ≥ 1
+    due: number;                 // ≥ 0
+    nextDueAt: string | null;    // earliest scheduled review of the deck's studied cards
   }[];
 }
 // Errors: 404 DECK_NOT_FOUND · 403 CARD_FORBIDDEN (deckId only) · 400 VALIDATION_ERROR
@@ -1001,11 +1002,22 @@ VALIDATION_ERROR`. Without either: due cards across all accessible
 decks, no new cards. Order: due learning, then reviews with new cards mixed in
 evenly, then learning cards due within 20 minutes (learn-ahead).
 
-`byDeck` is always present (may be `[]`): per deck in the request's scope, the
-due cards the query would return **ignoring `limit`** (`nextReviewAt ≤ now`,
-plus intraday learning/relearning within the learn-ahead window). New cards are
-never counted; only decks with `due ≥ 1`. Order: `due DESC, deckTitle ASC,
-deckId ASC`. Powers the `/review` hub.
+`byDeck` is always present (may be `[]`): every deck in the request's scope the
+user has studied (has SRS progress in), with the due cards the query would
+return **ignoring `limit`** (`nextReviewAt ≤ now`, plus intraday
+learning/relearning within the learn-ahead window). New cards are never
+counted; `due` may be `0` (nothing due yet; see `nextDueAt`). Order:
+`due DESC, nextDueAt ASC, deckTitle ASC, deckId ASC`. Powers the `/review` hub.
+
+#### `DELETE /srs/decks/:deckId/progress`  *(auth)*
+```ts
+// 200 Response
+{ deleted: number }   // progress rows removed (0 when there were none)
+// Errors: 400 VALIDATION_ERROR (deckId not a uuid)
+```
+"Remove from Practice": deletes only the caller's `CardProgress` rows for the
+deck's cards, so its cards become new again and the deck leaves `byDeck`.
+Sessions, XP and daily activity are kept.
 
 #### `GET /srs/due`  *(auth)*
 ```ts

@@ -235,6 +235,11 @@ export const queue = async (userId: string, query: QueueQuery, tz: string = DEFA
     };
 };
 
+/** Remove a deck from Practice: deletes only this user's progress rows for it. */
+export const resetDeck = async (userId: string, deckId: string) => ({
+    deleted: await srsRepo.deleteDeckProgress(userId, deckId),
+});
+
 export const due = async (ownerId: string, limit = 50): Promise<DueCardDto[]> => {
     const rows = await srsRepo.findDueCards(ownerId, limit);
     return rows.map((r) => ({

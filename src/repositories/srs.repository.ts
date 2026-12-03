@@ -90,11 +90,14 @@ export type DeckDueRow = {
     coverColor: string | null;
     glyph: string | null;
     due: number;
+    /** Earliest scheduled review of the deck's studied cards (may be in the past). */
+    nextReviewAt?: Date | null;
 };
 
-// Per-deck count of the cards queueData would return as due, ignoring its review
-// cap: due reviews and (re)learning, plus intraday learning inside the learn-ahead
-// window. New cards never count. Same access rule as accessibleCardScope.
+// Every deck the user has studied (has progress in), with the count of cards
+// queueData would return as due, ignoring its review cap: due reviews and
+// (re)learning, plus intraday learning inside the learn-ahead window (may be 0).
+// New cards never count. Same access rule as accessibleCardScope.
 export const dueByDeck = (
     userId: string,
     scope: DeckScope,
@@ -107,22 +110,30 @@ export const dueByDeck = (
                d.title         AS "deckTitle",
                d."coverColor"  AS "coverColor",
                d.glyph         AS "glyph",
-               COUNT(*)::int   AS "due"
+               (COUNT(*) FILTER (WHERE
+                    (cp.state = 'review' AND cp."nextReviewAt" <= ${now})
+                 OR (cp.state IN ('learning', 'relearning')
+                     AND (cp."nextReviewAt" <= ${now}
+                          OR (cp."learningStepSecs" < 86400 AND cp."nextReviewAt" <= ${ahead})))
+               ))::int         AS "due",
+               MIN(cp."nextReviewAt") AS "nextReviewAt"
           FROM card_progresses cp
           JOIN cards c ON c.id = cp."cardId"
           JOIN decks d ON d.id = c."deckId"
          WHERE cp."userId" = ${userId}
            AND (d."authorId" = ${userId} OR d."isPublic" = true)
            AND (${deckIds}::text[] IS NULL OR c."deckId" = ANY(${deckIds}::text[]))
-           AND (
-                (cp.state = 'review' AND cp."nextReviewAt" <= ${now})
-             OR (cp.state IN ('learning', 'relearning')
-                 AND (cp."nextReviewAt" <= ${now}
-                      OR (cp."learningStepSecs" < 86400 AND cp."nextReviewAt" <= ${ahead})))
-           )
          GROUP BY d.id
-         ORDER BY "due" DESC, d.title ASC, d.id ASC
+         ORDER BY "due" DESC, "nextReviewAt" ASC, d.title ASC, d.id ASC
     `;
+};
+
+// "Remove from Practice": forget this user's SRS progress for one deck.
+export const deleteDeckProgress = async (userId: string, deckId: string): Promise<number> => {
+    const { count } = await prisma.cardProgress.deleteMany({
+        where: { userId, card: { deckId } },
+    });
+    return count;
 };
 
 export const findProgress = (userId: string, cardId: string) =>
