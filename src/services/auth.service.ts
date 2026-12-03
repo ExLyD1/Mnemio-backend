@@ -155,11 +155,9 @@ export const verifyEmail = async (
         throw new BadRequestError('AUTH_INVALID_CODE', 'Invalid verification code');
     }
 
-    if (user.emailVerifiedAt) {
-        // Idempotent: already verified — just issue tokens.
-        return buildAuthResult(fastify, user, ctx);
-    }
-
+    // Security: a valid code is required EVERY time, verified or not. This used to
+    // return tokens for an already-verified user without checking the code, and
+    // user ids are public (deck authors), so it was an account takeover.
     const verification = await authRepo.findActiveVerification(user.id);
     if (!verification) {
         await authRepo.writeAuditLog({
@@ -191,14 +189,18 @@ export const verifyEmail = async (
     }
 
     await authRepo.consumeVerification(verification.id);
-    const verifiedUser = await authRepo.markEmailVerified(user.id);
     await authRepo.writeAuditLog({
         userId: user.id,
         event: 'otp.verify.success',
         ip: ctx.ip ?? null,
     });
-    // First successful verification = the account is now real. The early-return
-    // above means re-verifying an already-verified account won't re-fire this.
+    if (user.emailVerifiedAt) {
+        // An existing account signing in with an emailed code.
+        analytics.track(user.id, 'login_completed', { method: 'email' });
+        return buildAuthResult(fastify, user, ctx);
+    }
+    // First successful verification = the account is now real (fires once).
+    const verifiedUser = await authRepo.markEmailVerified(user.id);
     emitAccountCreated(verifiedUser, 'email');
     return buildAuthResult(fastify, verifiedUser, ctx);
 };
