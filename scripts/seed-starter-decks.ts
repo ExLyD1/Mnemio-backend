@@ -82,6 +82,8 @@ const main = async (): Promise<void> => {
                 subjectSource: 'user',
                 isPublic: true,
                 featured: true,
+                // Stored count, normally kept up to date by the card service.
+                cardCount: deck.cards.length,
                 coverColor: COVERS[i % COVERS.length] ?? null,
                 cards: {
                     create: deck.cards.map((c, position) => ({
