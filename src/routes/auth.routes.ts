@@ -11,6 +11,8 @@ const authRoutes = async (fastify: FastifyInstance) => {
         { config: { rateLimit: otpLimit } },
         authController.verifyEmail,
     );
+    // Passwordless sign-up / sign-in: email → 6-digit code → /auth/verify-email.
+    fastify.post('/auth/email-code', { config: { rateLimit: otpLimit } }, authController.emailCode);
     fastify.post('/auth/resend-otp', { config: { rateLimit: otpLimit } }, authController.resendOtp);
     fastify.post('/auth/login', { config: { rateLimit: tightLimit } }, authController.login);
     fastify.post(
