@@ -13,6 +13,11 @@ export const discoverListQuerySchema = z.object({
     lang: langSchema.optional(),
     subject: z.enum(SUBJECTS).optional(),
     sort: z.enum(DISCOVER_SORTS).optional(),
+    // Hand-picked starter decks only (what onboarding offers per subject).
+    featured: z
+        .enum(['true', 'false', '1', '0'])
+        .transform((v) => v === 'true' || v === '1')
+        .optional(),
 });
 
 export type DiscoverListQuery = z.infer<typeof discoverListQuerySchema>;

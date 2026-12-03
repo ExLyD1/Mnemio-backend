@@ -56,8 +56,14 @@ export const listPublicDecks = async (
             q: query.q,
             lang: query.lang,
             subject: query.subject,
+            featured: query.featured,
         }),
-        discoverRepo.countPublicDecks({ q: query.q, lang: query.lang, subject: query.subject }),
+        discoverRepo.countPublicDecks({
+            q: query.q,
+            lang: query.lang,
+            subject: query.subject,
+            featured: query.featured,
+        }),
     ]);
 
     // The repo fetches limit + 1 rows; an extra row means another page exists,

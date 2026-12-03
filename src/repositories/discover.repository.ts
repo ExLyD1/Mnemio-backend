@@ -18,13 +18,18 @@ export type ListPublicDecksParams = {
     q: string | undefined;
     lang: string | undefined;
     subject: string | undefined;
+    featured?: boolean | undefined;
     sort: DiscoverCursorKind;
 };
 
 const baseWhere = (
-    params: Pick<ListPublicDecksParams, 'q' | 'lang' | 'subject'>,
+    params: Pick<ListPublicDecksParams, 'q' | 'lang' | 'subject' | 'featured'>,
 ): Prisma.DeckWhereInput => {
-    const where: Prisma.DeckWhereInput = { isPublic: true };
+    // Empty public decks ("Sasha", 0 cards) are noise in every listing.
+    const where: Prisma.DeckWhereInput = { isPublic: true, cards: { some: {} } };
+    if (params.featured) {
+        where.featured = true;
+    }
     if (params.q && params.q.length > 0) {
         where.OR = [
             { title: { contains: params.q, mode: 'insensitive' } },
@@ -78,8 +83,9 @@ export const listPublicDecks = ({ limit, cursor, sort, ...rest }: ListPublicDeck
     });
 };
 
-export const countPublicDecks = (params: Pick<ListPublicDecksParams, 'q' | 'lang' | 'subject'>) =>
-    prisma.deck.count({ where: baseWhere(params) });
+export const countPublicDecks = (
+    params: Pick<ListPublicDecksParams, 'q' | 'lang' | 'subject' | 'featured'>,
+) => prisma.deck.count({ where: baseWhere(params) });
 
 export const listFeatured = (limit: number) =>
     prisma.deck.findMany({
