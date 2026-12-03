@@ -26,7 +26,7 @@ const baseWhere = (
     params: Pick<ListPublicDecksParams, 'q' | 'lang' | 'subject' | 'featured'>,
 ): Prisma.DeckWhereInput => {
     // Empty public decks ("Sasha", 0 cards) are noise in every listing.
-    const where: Prisma.DeckWhereInput = { isPublic: true, cards: { some: {} } };
+    const where: Prisma.DeckWhereInput = { isPublic: true, cardCount: { gt: 0 } };
     if (params.featured) {
         where.featured = true;
     }
