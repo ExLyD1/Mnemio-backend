@@ -1,9 +1,10 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import * as decksRepo from '../src/repositories/decks.repository.js';
 import * as cardsRepo from '../src/repositories/cards.repository.js';
 import * as deckStatsRepo from '../src/repositories/deck-stats.repository.js';
 import * as sessionsRepo from '../src/repositories/sessions.repository.js';
 import * as srsRepo from '../src/repositories/srs.repository.js';
+import * as activityRepo from '../src/repositories/activity.repository.js';
 import * as decksService from '../src/services/decks.service.js';
 import * as sessionsService from '../src/services/sessions.service.js';
 import * as srsService from '../src/services/srs.service.js';
@@ -187,5 +188,41 @@ describe('srs.service.rate — independent SRS on shared public decks', () => {
             srsService.rate(VIEWER, { cardId: 'card-1', rating: 'good' }),
         ).rejects.toBeInstanceOf(ForbiddenError);
         expect(mSrs.upsertProgress).not.toHaveBeenCalled();
+    });
+});
+
+describe('srs.service.rate — daily "cards reviewed" counts each card once per day', () => {
+    const card = { id: 'card-1', deck: { authorId: OWNER, isPublic: false } };
+    // Noon UTC: "a minute ago" can never fall on yesterday.
+    beforeEach(() => {
+        vi.useFakeTimers({ now: new Date('2026-06-15T12:00:00Z'), toFake: ['Date'] });
+    });
+    afterEach(() => {
+        vi.useRealTimers();
+    });
+    const rateWithLastReview = async (lastReviewedAt: Date | null) => {
+        vi.mocked(activityRepo.recordReview).mockClear();
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        mCards.findCardWithOwner.mockResolvedValue(card as any);
+        mSrs.findProgress.mockResolvedValue(
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
+            lastReviewedAt ? ({ lastReviewedAt, state: 'learning' } as any) : null,
+        );
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        mSrs.upsertProgress.mockImplementation(async (data: any) => data);
+        await srsService.rate(OWNER, { cardId: 'card-1', rating: 'again' }, 'UTC');
+        return vi.mocked(activityRepo.recordReview).mock.calls.length;
+    };
+
+    it('counts the first rating of a card today', async () => {
+        expect(await rateWithLastReview(null)).toBe(1);
+    });
+
+    it('does not count a same-day repeat of the same card', async () => {
+        expect(await rateWithLastReview(new Date(Date.now() - 60_000))).toBe(0);
+    });
+
+    it('counts a card again on a new day', async () => {
+        expect(await rateWithLastReview(new Date(Date.now() - 2 * 86_400_000))).toBe(1);
     });
 });
