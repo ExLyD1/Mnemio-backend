@@ -11,7 +11,7 @@ import { ForbiddenError, NotFoundError } from '../shared/errors.js';
 import { scheduleAnswer, previewsFor, mixNewWithReviews } from './srs-scheduling.js';
 import { SRS_DEFAULTS } from './srs-engine.js';
 import { dayNumber, rollover } from './srs-clock.js';
-import { DEFAULT_TZ } from './tz.js';
+import { DEFAULT_TZ, tzDayKey } from './tz.js';
 import {
     toPublicDeckDue,
     toPublicProgress,
@@ -82,12 +82,19 @@ export const rate = async (
     trackStudied(ownerId, card.deckId, [input.cardId]);
 
     // Roll the day's activity counters. Hard is a passing answer in Anki.
-    activityRepo
-        .recordReview(ownerId, { wasCorrect: input.rating !== 'again', tz })
-        .catch((err) => {
-            // eslint-disable-next-line no-console
-            console.error('[activity] recordReview failed', err);
-        });
+    // A card counts once per local day: intraday repeats of a learning card
+    // ("again" → shown again) used to inflate "cards reviewed" ~3×. Accuracy
+    // follows the same rule, so it reflects the first answer of the day.
+    const seenToday =
+        !!existing?.lastReviewedAt && tzDayKey(existing.lastReviewedAt, tz) === tzDayKey(now, tz);
+    if (!seenToday) {
+        activityRepo
+            .recordReview(ownerId, { wasCorrect: input.rating !== 'again', tz })
+            .catch((err) => {
+                // eslint-disable-next-line no-console
+                console.error('[activity] recordReview failed', err);
+            });
+    }
 
     const newAchievements = await achievementsService.evaluate(ownerId, 'rate').catch(() => []);
     mark('achievements');
