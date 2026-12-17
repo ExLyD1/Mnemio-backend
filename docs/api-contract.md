@@ -1938,8 +1938,9 @@ event: token
 data: { delta: string }             // one event per provider chunk
 
 # Optional pair — emitted only when the model calls a tool.
-# Tools: create_deck (always) and add_cards (only when the request carried a
-# deckId the user owns).
+# Tools: the server picks per turn from the message (create_deck for "create",
+# add_cards for "add" or when the request carried a deckId the user owns; both
+# when unclear). add_cards needs the user to own at least one deck.
 event: tool_use
 data: { name: 'create_deck' | 'add_cards', input: { topic?, words?, ... } }
 
@@ -1973,9 +1974,9 @@ data: { code: string, message: string, details?: object }
 - **`create_deck`** — when the user wants a NEW deck (explicit words, topic
   request, "make me a deck"…). Persists a fresh `Deck` + `Card[]`; attachment
   `action: 'created'`.
-- **`add_cards`** — appends to the deck the user is viewing. Offered **only**
-  when the request carried a `deckId` the caller owns; the target deckId comes
-  from that context (never from the model), and the new cards use the deck's
+- **`add_cards`** — appends to one of the caller's own decks: the attached
+  `deckId` by default, or another owned deck the model names (exact, near-miss
+  or id match; an unknown name writes nothing). The new cards use that deck's
   own languages. Persists `Card[]` onto the existing deck via the same
   bulk-create path; attachment `action: 'appended'`, `addedCount: N`, and
   `cardCount` = the deck's new total.

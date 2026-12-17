@@ -3,6 +3,7 @@
 import { normalizeLang, langDisplayName } from '../shared/lang.js';
 import { promptLang } from './ai.prompts.js';
 import type { UserLanguages } from './chat.tools.js';
+import type { ChatIntent } from './chat.intent.js';
 
 // In-context deck the user currently has open. When present, the assistant is
 // allowed to append cards to it via the add_cards tool.
@@ -26,6 +27,8 @@ Critical: NEVER state or imply that a deck was created or that cards were added/
 Critical: after a successful deck write, name the deck by the exact title in the tool result ("Added 2 cards to «QA-Fruits» — 11 cards now"), never a vague "your deck". List the cards using the exact words from the tool result and nothing else; if it reports skipped words, say they were already in the deck. If the result reports fewer cards than the user asked for, say so plainly.
 
 What you cannot do — say so honestly, in one short line, and point at the app instead of pretending: you cannot edit, rename or delete a deck or card, remove cards, move cards between decks, merge decks, publish or share a deck, undo anything, or start or record a study session. You have no memory of other conversations and cannot read a deck's existing cards. Never invent an app limit: one request creates up to 20 cards, a deck can hold any number of cards, and if you don't know a limit, say you don't know.
+
+Bracketed notes like "[context, never repeat: ...]" in earlier messages are hidden app context. Never write them, or anything shaped like "(Deck ...)", in your reply.
 
 Failures are final: nothing is queued, retried in the background, or "being worked on". If a tool fails, say what failed and what the user can do now. Never promise that it will happen later.
 
@@ -82,7 +85,8 @@ Choose definitionsLanguage: the language the user asks for ("definitions in Engl
 Language rules:
 - wordsLanguage and definitionsLanguage must differ, unless the user explicitly asks for a monolingual deck (e.g. "English words with English definitions") — then pass both, set to the same code.
 - Never use the user's native language as wordsLanguage unless they say they are learning it. The app language is the user's own language too — it is never the language being learned just because it is the app language.
-- "X–Y dictionary", "from X to Y", "X→Y": the foreign language the user is learning is wordsLanguage and the one they know is definitionsLanguage. If you can't tell which is which, ask.
+- "X–Y dictionary", "from X to Y", "X→Y", "X-Y deck", "з X на Y": X is wordsLanguage and Y is definitionsLanguage, exactly as written — this overrides the user's native language and any earlier deck in the chat. (Only a bare "dictionary" with no direction needs you to work out which is the foreign one; if you can't tell, ask.)
+- Languages the user names in this message always beat the languages of earlier decks and the profile.
 - Always pass ISO 639-1 codes: uk (not ua), ja (not jp), zh (not cn), ko (not kr), el (not gr), cs (not cz).
 - Call create_deck at most once per message. If the user wants several decks (e.g. one in English and one in German), create the first and offer to make the next.
 - If the user says a deck came out in the wrong language, create a new deck with the corrected languages and mention they can delete the old one.
@@ -149,6 +153,7 @@ export const buildChatSystemPrompt = (
     userLangs?: UserLanguages,
     budget?: ChatBudgetContext,
     deckTitles: string[] = [],
+    intent: ChatIntent = 'auto',
 ): string => {
     let prompt = BASE_PROMPT;
     const localeCode = normalizeLang(locale);
@@ -173,9 +178,15 @@ The user's app language is ${localeName}. Always reply in ${localeName}, even if
         const definitions = promptLang(deck.sourceLanguage);
         prompt += `
 
-The user is currently viewing the deck "${deck.title}" (words in ${words}, definitions in ${definitions}). When they ask to add words or cards to "this deck", "my deck", or the deck they're looking at, call add_cards (NOT create_deck) and pass deckTitle exactly as "${deck.title}". The cards will be appended to that deck and always use its languages: if the user gives words in ${definitions}, translate them into ${words} first and pass the translations; if they want words in a different language than ${words}, don't add them here — offer to create a new deck instead. If they name a different one of their decks, pass that deck's exact title instead.`;
+The user attached the deck "${deck.title}" (words in ${words}, definitions in ${definitions}) to this chat. You CAN see which deck it is: never say you can't see an attached deck or file, and never ask which deck they mean. When they ask to add words or cards, or just send words, call add_cards (NOT create_deck) and pass deckTitle exactly as "${deck.title}". The cards will be appended to that deck and always use its languages: if the user gives words in ${definitions}, translate them into ${words} first and pass the translations; if they want words in a different language than ${words}, don't add them here — offer to create a new deck instead. If they name a different one of their decks, pass that deck's exact title instead.`;
     }
     prompt += deckListSection(deckTitles);
+    if (intent === 'add') {
+        prompt +=
+            '\n\nThis message is about adding cards to an existing deck: use add_cards only. If add_cards fails, say plainly why in one short line.';
+    } else if (intent === 'create') {
+        prompt += '\n\nThis message asks for a NEW deck: use create_deck only, never add_cards.';
+    }
     if (hasImage) {
         prompt += IMAGE_ATTACHMENT_CLAUSE;
     }
