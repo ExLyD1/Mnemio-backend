@@ -633,14 +633,24 @@ const resolveTargetDeck = async (
     claimedTitle: string | undefined,
 ) => {
     const key = claimedTitle ? compareKey(claimedTitle) : '';
-    if (openDeckId) {
-        const open = await decksRepo.findDeckById(openDeckId, userId);
-        if (open && (!key || compareKey(open.title) === key)) {
-            return { deck: open };
-        }
+    const open = openDeckId ? await decksRepo.findDeckById(openDeckId, userId) : null;
+    if (open && (!key || compareKey(open.title) === key)) {
+        return { deck: open };
     }
     const titles = await decksRepo.listDeckTitles(userId);
-    const matches = key ? titles.filter((d) => compareKey(d.title) === key) : [];
+    const exact = key ? titles.filter((d) => compareKey(d.title) === key) : [];
+    // Near misses ("Німецькі вирази B2" for "Німецькі вирази B2 — повсякденні
+    // розмови") and a deck id passed as the title still resolve when unambiguous.
+    const matches =
+        exact.length > 0 || !key
+            ? exact
+            : titles.filter((d) => {
+                  const k = compareKey(d.title);
+                  return (
+                      d.id === claimedTitle ||
+                      (k.length > 0 && (k.includes(key) || key.includes(k)))
+                  );
+              });
     const [only] = matches;
     const deck =
         matches.length === 1 && only ? await decksRepo.findDeckById(only.id, userId) : null;

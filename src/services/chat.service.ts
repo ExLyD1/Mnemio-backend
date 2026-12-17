@@ -35,6 +35,7 @@ import {
 } from './chat.tools.js';
 import { normalizeLang } from '../shared/lang.js';
 import { promptLang } from './ai.prompts.js';
+import { detectIntent, type ChatIntent } from './chat.intent.js';
 
 // Same selector ai.service uses — keeps the mock/real switch single-sourced
 // at env.AI_PROVIDER.
@@ -73,8 +74,33 @@ export const claimsWrite = (text: string): boolean => WRITE_CLAIM.test(text);
 
 export const noWriteReply = (locale: string | null | undefined): string =>
     normalizeLang(locale) === 'uk'
-        ? 'Вибач, я нічого не зберегла — жодної картки не додано. Скажи, в яку колоду додати ці слова, і я спробую ще раз.'
-        : "Sorry, nothing was saved — no cards were added. Tell me which deck to add them to and I'll try again.";
+        ? 'Вибач, я нічого не зберегла — жодної картки не додано. Спробуй ще раз.'
+        : 'Sorry, nothing was saved — no cards were added. Please try again.';
+
+// What the user reads when a write tool failed and the model still wrote a
+// completion-sounding reply. Says the real reason instead of a generic "which deck".
+export const failureReply = (
+    reason: string | undefined,
+    locale: string | null | undefined,
+): string => {
+    const uk = normalizeLang(locale) === 'uk';
+    switch (reason) {
+        case 'DECK_NOT_FOUND':
+            return uk
+                ? 'Не знайшла таку колоду серед твоїх, тож нічого не додано. Прикріпи колоду під полем вводу або напиши її точну назву.'
+                : "I couldn't find that deck among yours, so nothing was added. Attach the deck below the input or write its exact title.";
+        case 'ALL_DUPLICATES':
+            return uk
+                ? 'Усі ці слова вже є в колоді — нічого нового не додано.'
+                : 'All of these words are already in the deck, so nothing new was added.';
+        case 'AI_BUDGET_EXCEEDED':
+            return uk
+                ? 'На сьогодні ліміт вичерпано, тому нічого не збережено. Він оновиться завтра.'
+                : "Today's limit is used up, so nothing was saved. It resets tomorrow.";
+        default:
+            return noWriteReply(locale);
+    }
+};
 
 export const cancelReply = async (userId: string, conversationId: string): Promise<void> => {
     if (!(await chatRepo.findConversation(conversationId, userId))) {
@@ -246,7 +272,8 @@ const loadUserLanguages = async (userId: string): Promise<UserLanguages> => {
 
 // Prior turns go to the model as plain text, so a deck made earlier would
 // lose its languages ("make another one" then drifts). Append them to the
-// assistant turn that produced the deck.
+// assistant turn that produced the deck, marked as context so the model
+// does not copy it into its own reply.
 const withDeckNote = (turn: {
     role: 'user' | 'assistant';
     content: string;
@@ -255,7 +282,7 @@ const withDeckNote = (turn: {
     const notes = (fromDbAttachments(turn.attachments) ?? []).flatMap((a) =>
         a.sourceLanguage && a.targetLanguage
             ? [
-                  `(Deck "${a.title}": words in ${promptLang(a.targetLanguage)}, definitions in ${promptLang(a.sourceLanguage)})`,
+                  `[context, never repeat: deck "${a.title}", words in ${promptLang(a.targetLanguage)}, definitions in ${promptLang(a.sourceLanguage)}]`,
               ]
             : [],
     );
@@ -282,8 +309,15 @@ const toolsForUser = (
     signal: AbortSignal,
     assistantMessageId: string,
     hasDecks: boolean,
+    intent: ChatIntent,
 ): ChatToolsConfig => ({
-    defs: hasDecks ? [CREATE_DECK_TOOL_DEF, ADD_CARDS_TOOL_DEF] : [CREATE_DECK_TOOL_DEF],
+    // The intent router narrows the tools so the model cannot pick the wrong one.
+    defs:
+        hasDecks && intent === 'add'
+            ? [ADD_CARDS_TOOL_DEF]
+            : intent === 'create' || !hasDecks
+              ? [CREATE_DECK_TOOL_DEF]
+              : [CREATE_DECK_TOOL_DEF, ADD_CARDS_TOOL_DEF],
     run: async (call): Promise<ChatToolOutcome> => {
         signal.throwIfAborted();
         if (call.name === 'create_deck') {
@@ -387,6 +421,12 @@ export const sendMessage = async (
         const deckTitles = (await decksRepo.listDeckTitles(userId, DECK_LIST_FOR_MODEL)).map(
             (d) => d.title,
         );
+        const intent = detectIntent({
+            message: content,
+            hasOpenDeck: !!deckCtx,
+            hasImage: !!opts.image,
+            deckTitles,
+        });
 
         // Real remaining allowance, so the reply can state it instead of inventing
         // one (and so an exhausted budget costs a sentence, not a doomed tool call).
@@ -423,6 +463,7 @@ export const sendMessage = async (
         let tokensOutput = 0;
         let attachments: ChatAttachment[] | undefined;
         let isAutoTitleTurn = false;
+        let failedReason: string | undefined;
         const userMessage = toPublicMessage(userRowDb);
 
         try {
@@ -467,6 +508,7 @@ export const sendMessage = async (
                         userLangs,
                         budgetCtx,
                         deckTitles,
+                        intent,
                     ),
                     maxOutputTokens: env.AI_CHAT_MAX_OUTPUT_TOKENS,
                     tools: toolsForUser(
@@ -478,6 +520,7 @@ export const sendMessage = async (
                         signal,
                         assistantPlaceholder.id,
                         deckTitles.length > 0,
+                        intent,
                     ),
                 },
                 {
@@ -503,6 +546,9 @@ export const sendMessage = async (
                                     ...(attachments ?? []),
                                     event.data as ChatAttachment,
                                 ];
+                            } else {
+                                failedReason = (event.data as { reason?: string } | undefined)
+                                    ?.reason;
                             }
                             onFrame({
                                 type: 'tool_result',
@@ -530,12 +576,14 @@ export const sendMessage = async (
             if (result.attachments && result.attachments.length > 0) {
                 attachments = result.attachments as ChatAttachment[];
             }
-            // The prompt forbids claiming a write that didn't happen, but the
-            // model still did ("додав 7 карток" with nothing saved). Never store
-            // or show such a claim: it also poisons later turns, which replay
-            // this text as history.
+            // The model sometimes claims a write that didn't happen ("додав 7
+            // карток" with nothing saved). Never store or show such a claim: it
+            // poisons later turns, which replay this text as history. If a tool
+            // ran and failed, say the real reason.
             if (!attachments && claimsWrite(buffer)) {
-                buffer = noWriteReply(opts.locale);
+                buffer = failedReason
+                    ? failureReply(failedReason, opts.locale)
+                    : noWriteReply(opts.locale);
             }
         } catch (err) {
             // Save whatever we got so the FE can render the partial reply, and

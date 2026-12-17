@@ -309,9 +309,8 @@ describe('chat.service / sendMessage', () => {
             { deckId: 'deck-9' },
         );
 
-        // add_cards is offered alongside create_deck, and the deck context is injected.
-        expect(seenToolNames).toContain('add_cards');
-        expect(seenToolNames).toContain('create_deck');
+        // "add ... to this deck" with a deck attached: only add_cards is offered.
+        expect(seenToolNames).toEqual(['add_cards']);
         expect(seenPrompt).toContain('My French deck');
         // Saved message = provider content (round-2 authoritative) + attachment.
         expect(mockedRepo.finalizeAssistantMessage).toHaveBeenCalledWith(
@@ -475,7 +474,7 @@ describe('chat.service / sendMessage', () => {
 
         expect(seenMessages[0]).toEqual({ role: 'user', content: 'German food words' });
         expect(seenMessages[1]?.content).toBe(
-            'Done!\n\n(Deck "Food": words in German (de), definitions in Ukrainian (uk))',
+            'Done!\n\n[context, never repeat: deck "Food", words in German (de), definitions in Ukrainian (uk)]',
         );
     });
 
